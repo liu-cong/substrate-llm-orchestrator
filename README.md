@@ -1,45 +1,61 @@
 # substrate-llm-orchestrator
 
-`substrate-llm-orchestrator` is a standalone reverse proxy, pure-Go ZeroMQ session-event subscriber, and central session lifecycle orchestrator that bridges `llm-d` and Agent Substrate (`go.ate.dev/substrate`). It keeps inference KV cache residency and sandbox actor compute state aligned without CGO or `libzmq`.
+`substrate-llm-orchestrator` is a standalone drop-in reverse proxy in front of `atenet-router`, a pure-Go ZeroMQ session-event subscriber, and a central session lifecycle controller that bridges `llm-d` and Agent Substrate (`go.ate.dev/substrate`). It keeps inference KV cache residency and sandbox actor compute state aligned without CGO or `libzmq`.
 
 ## Architecture
 
-The orchestrator sits in front of `atenet-router` on the tool execution path and subscribes to session events emitted by `llm-d`. From these two streams, it infers unified session state (`NEW`, `RUNNING`, `ACTING`, `IDLE`, `DELETED`) and coordinates both planes:
+`substrate-orchestrator` accepts any HTTP request or `HTTP CONNECT` tunnel that `atenet-router` accepts, subscribes to session events emitted by `llm-d`, and keeps both planes in sync across unified session states (`NEW`, `RUNNING`, `ACTING`, `IDLE`, `DELETED`):
 
-- **Token-1 actor pre-warming**: When `llm-d` emits `TOOL_CALL_DETECTED` over ZMQ, the orchestrator asynchronously invokes `ResumeActor` so actor restore overlaps LLM argument decoding.
+- **Drop-in `atenet-router` proxy**: Forwards every HTTP method and path (including `POST /execute`, `POST /v1alpha/envs/{id}/mcp`, `POST /v1alpha/tools/exec`, `GET`, `PUT`, and `DELETE`) plus `HTTP CONNECT` tunnels. Streaming Server-Sent Events (SSE) and chunked responses flush immediately without buffering (`FlushInterval: -1`).
+- **Token-1 actor pre-warming**: When `llm-d` emits `TOOL_CALL_DETECTED` over ZeroMQ, the orchestrator calls `ResumeActor` asynchronously so actor restore overlaps LLM argument decoding.
 - **Long-TTFT and post-stop suspension**: When `REQUEST_ADMITTED` reports `estimated_ttft_ms` above `--break-even-ttft-ms`, or after `--stop-grace` following `finish_reason=stop`, the orchestrator suspends idle `tool-executor` actors while leaving `in-actor-agent` actors running.
-- **Tool proxy and KV duration hints**: Incoming `POST /v1alpha/tools/exec` requests validate standardized headers, serialize safely behind any in-flight suspend or pre-warm RPC, forward exact headers and payloads to `atenet-router`, and notify `llm-d` with `ACTING` plus `tool_duration_hint_ms` asynchronously.
-- **Central dual-plane idle inferrer**: After `--idle-timeout` with no active LLM or tool work, a single timer suspends the Substrate actor via `ateapi` and posts `IDLE` to `llm-d` so both planes transition together.
+- **Suspend barrier and KV duration hints**: Every proxied HTTP request and `HTTP CONNECT` tunnel serializes behind any in-flight suspend or pre-warm RPC, wakes a suspended actor before forwarding, tracks active execution for the full lifetime of the request or tunnel, and notifies `llm-d` with `ACTING` and `tool_duration_hint_ms` asynchronously when bound to a session.
+- **Central dual-plane idle inferrer**: After `--idle-timeout` with no active LLM or actor traffic, one timer suspends the Substrate actor via `ateapi` and posts `IDLE` to `llm-d` so both planes transition together.
 
 ```mermaid
 flowchart LR
-	Client["Agent Client"] -->|"POST /v1alpha/tools/exec + Headers"| Orch["substrate-orchestrator"]
+	Client["Agent Client"] -->|"Any HTTP Method, SSE, or CONNECT"| Orch["substrate-orchestrator"]
 	LLMD["llm-d"] -.->|"ZMQ PUB session.events"| Orch
 	Orch -->|"POST /v1alpha/sessions/{id}/state"| LLMD
-	Orch -->|"Reverse proxy (direct mTLS or router-forwarder)"| Aterouter["atenet-router"]
-	Orch -->|"gRPC Create / Resume / Suspend / Delete"| AteAPI["ateapi (api.ate-system.svc:443)"]
+	Orch -->|"Reverse proxy & CONNECT (direct mTLS or router-forwarder)"| Aterouter["atenet-router"]
+	Orch -->|"gRPC Create, Resume, Suspend, Delete"| AteAPI["ateapi (api.ate-system.svc:443)"]
 ```
 
 ### Repository layout
 
-- `pkg/protocol`: Standardized HTTP headers, lifecycle enums, ZMQ `SessionEvent`, `SessionStateUpdateRequest`, `ToolExecRequest`, and boundary validators.
+- `pkg/protocol`: Standardized HTTP headers, `atenet-router` target resolution (`Ate-Target-Actor` and `Host` subdomain fallback), lifecycle enums, ZMQ `SessionEvent`, `SessionStateUpdateRequest`, and boundary validators.
 - `pkg/clock`: Scalable `VirtualClock` (`Scale=1.0` in production, accelerated scaling in tests).
-- `pkg/substrate`: `go.ate.dev/substrate v1.0.0` TLS gRPC `ATEClient` (with rotating ServiceAccount Bearer tokens, `context.WithoutCancel` actor cleanup, and live active, resuming, and suspended accounting), `ATEHTTPBridge`, rotating pod-certificate mTLS transport, and allowlisted `ForwarderHandler`.
-- `pkg/orchestrator`: HTTP reverse proxy, pure-Go `zmq4` subscriber, single-flight suspend and pre-warm linearization, and dual-plane idle inferrer.
-- `cmd/substrate-orchestrator`: Standalone orchestrator binary wiring the HTTP proxy, ZMQ subscriber, and optional in-process `ATEHTTPBridge`.
+- `pkg/substrate`: `go.ate.dev/substrate v1.0.0` TLS gRPC `ATEClient` (with rotating ServiceAccount Bearer tokens, `context.WithoutCancel` actor cleanup, and live active, resuming, and suspended accounting), `ATEHTTPBridge`, rotating pod-certificate mTLS transport and `CONNECT` dialer, and allowlisted `ForwarderHandler`.
+- `pkg/orchestrator`: Catch-all `atenet-router` reverse proxy (`ProxyHandler`), `HTTP CONNECT` tunneling, pure-Go `zmq4` subscriber, single-flight suspend and pre-warm linearization, and dual-plane idle inferrer.
+- `cmd/substrate-orchestrator`: Standalone binary wiring the data-plane proxy, optional separate `--admin-addr` control listener, ZMQ subscriber, and optional in-process `ATEHTTPBridge`.
 - `cmd/router-forwarder`: Optional scoped `ate-system/sa/ate-client` mTLS forwarder for environments that avoid modifying the `atenet-router` SPIFFE allowlist.
-- `deploy/k8s`: Generic Kubernetes manifests for `substrate-orchestrator` and `router-forwarder`.
+- `deploy/k8s`: Generic Kubernetes manifests for `substrate-orchestrator` (using `--admin-addr=:9090` for collision-free data-plane proxying on `:8090`) and `router-forwarder`.
 
-## Standardized HTTP headers
+## Drop-in `atenet-router` routing contract
 
-Every tool request sent to `POST /v1alpha/tools/exec` is validated at the boundary using these headers:
+`substrate-orchestrator` resolves the target actor on every proxied HTTP request and `HTTP CONNECT` tunnel in two steps:
+
+1. **`Ate-Target-Actor` header (primary)**: Parses `<atespace>/<actor>` or `<atespace>/<actor>:<port>` with DNS-1123 label segments. Duplicate headers and comma-joined values fail with `400 Bad Request` to match `atenet-router` anti-smuggling rules. The proxy forwards the normalized canonical `<atespace>/<actor>` header to `atenet-router`.
+2. **`Host` or `:authority` subdomain (fallback)**: When `Ate-Target-Actor` is absent, parses `<actor>.<atespace>.<domain>[:<port>]` (for example `actor-1.team-a.actor.local` or `actor-1.team-a.actors.resources.substrate.ate.dev:9090`) and injects canonical `Ate-Target-Actor: <atespace>/<actor>` upstream. IP literals and Kubernetes `.svc` service hostnames are rejected with `400 Bad Request`.
+
+For `HTTP CONNECT` requests, the proxy resolves the target actor and port (from `Ate-Target-Actor` or the `CONNECT` authority), waits out any in-flight suspend, wakes the actor through `ResumeActor` if suspended, dials upstream `atenet-router` (over plain TCP or rotating mTLS), sends upstream `CONNECT`, and pipes bytes bidirectionally via `http.Hijacker` with TCP half-close support. Active tool accounting stays incremented for the entire lifetime of the tunnel so the idle inferrer does not suspend an actor mid-connection.
+
+### Standardized HTTP headers
+
+Callers that do not send `X-Session-Id` or `X-Actor-Role` still proxy cleanly: the orchestrator matches any existing session bound to the target actor or falls back to `<atespace>/<actor>` as the inferred session key without fabricating an upstream `X-Session-Id` header.
 
 | Header | Required | Description |
 | --- | --- | --- |
-| `X-Session-Id` | Yes | Unique session identifier shared across `llm-d` and Agent Substrate. |
-| `Ate-Target-Actor` | Yes (tool routes) | Target actor reference in `<atespace>/<actor>` format. |
-| `X-Actor-Role` | Yes (tool routes) | Actor participation role: `tool-executor` or `in-actor-agent`. |
+| `Ate-Target-Actor` | Yes (unless `Host` subdomain is set) | Target actor reference in `<atespace>/<actor>` or `<atespace>/<actor>:<port>` format. |
+| `X-Session-Id` | No | Session identifier shared across `llm-d` and Agent Substrate. When omitted, the orchestrator infers `<atespace>/<actor>` locally and forwards transparently. |
+| `X-Actor-Role` | No | Actor participation role (`tool-executor` or `in-actor-agent`). Validated when present. |
 | `X-Tool-Duration-Hint-Ms` | No | Non-negative estimated tool duration in milliseconds forwarded to `llm-d` for KV tiering decisions. |
+
+## Data-plane and admin separation
+
+Run `substrate-orchestrator` with `--admin-addr=:9090` for strict drop-in `atenet-router` deployments. In this mode, `--listen` (`:8090`) serves only `Orchestrator.ProxyHandler()` so in-actor paths such as `/healthz`, `/v1alpha/metrics`, or `/v1alpha/sessions/...` forward to the actor with zero path collisions, while `--admin-addr` serves orchestrator health, session control, metrics, and the optional `ATEHTTPBridge`.
+
+When `--admin-addr` is empty, admin routes are muxed onto `--listen` alongside the catch-all proxy on `/` and direct `HTTP CONNECT` handling.
 
 ## ZMQ SUB event contract
 
@@ -68,31 +84,31 @@ The orchestrator sends `POST {llmd-router-url}/v1alpha/sessions/{id}/state` with
 
 The orchestrator emits three sources:
 
-- `orchestrator-tool-proxy`: `ACTING` with `tool_duration_hint_ms` on tool arrival.
-- `central-idle-inferrer`: `IDLE` after `--idle-timeout` with no active LLM or tool work.
+- `orchestrator-tool-proxy`: `ACTING` with `tool_duration_hint_ms` on proxied actor request arrival.
+- `central-idle-inferrer`: `IDLE` after `--idle-timeout` with no active LLM or actor traffic.
 - `orchestrator-delete`: `DELETED` on `DELETE /v1alpha/sessions/{id}`.
 
 ## Agent Substrate gRPC and `atenet-router` proxy
 
-When `--ate-grpc-endpoint` is set, `substrate-orchestrator` dials `api.ate-system.svc:443` over TLS gRPC with `round_robin` balancing and per-RPC Bearer tokens re-read from `--ate-token-file` on every call. It mounts an in-process `ATEHTTPBridge` exposing actor lifecycle endpoints and live residency metrics on the same listener, and deletes all tracked actors on shutdown using `context.WithoutCancel`.
+When `--ate-grpc-endpoint` is set, `substrate-orchestrator` dials `api.ate-system.svc:443` over TLS gRPC with `round_robin` balancing and per-RPC Bearer tokens re-read from `--ate-token-file` on every call. It mounts an in-process `ATEHTTPBridge` exposing actor lifecycle endpoints and live residency metrics on the admin listener (or `--listen` in single-port mode), and deletes all tracked actors on shutdown using `context.WithoutCancel`.
 
-Tool traffic to `atenet-router` supports two modes:
+Upstream traffic to `atenet-router` supports two modes:
 
-1. **Direct mTLS**: Set `--aterouter-url=https://atenet-router.ate-system.svc:443` and `--aterouter-cert-file=/var/run/ate/credential-bundle.pem`. The transport reloads rotated pod certificates automatically and scopes mTLS strictly to the `atenet-router` host so plain HTTP calls to `llm-d` remain unaffected.
+1. **Direct mTLS**: Set `--aterouter-url=https://atenet-router.ate-system.svc:443` and `--aterouter-cert-file=/var/run/ate/credential-bundle.pem`. The transport reloads rotated pod certificates automatically for both HTTP reverse proxying and `HTTP CONNECT` dials, and scopes mTLS strictly to the `atenet-router` host so plain HTTP calls to `llm-d` remain unaffected.
 2. **Scoped forwarder**: Deploy `cmd/router-forwarder` inside `ate-system` under ServiceAccount `ate-client` with `--atespaces=<allowlist>`, then point `--aterouter-url` at the forwarder Service over plain HTTP. The forwarder enforces exact single-header `Ate-Target-Actor` allowlisting and forwards over rotating mTLS.
 
 ### Orchestrator HTTP endpoints
 
-| Method and path | Description |
-| --- | --- |
-| `GET /healthz` | Liveness and readiness status (`{"ok": true, "optimize": ...}`). |
-| `POST /v1alpha/tools/exec` | Validated tool reverse proxy to `atenet-router` with pre-warm join and `X-Orchestrator-Wake-Wait-Ms` response header. |
-| `POST /v1alpha/sessions/{id}/bind` | Explicitly bind a session ID to `actor_id` (`<atespace>/<actor>`) and `actor_role`. |
-| `GET /v1alpha/sessions/{id}` | Inspect tracked session state, actor state, and in-flight counters. |
-| `DELETE /v1alpha/sessions/{id}` | Delete the bound Substrate actor and notify `llm-d` with `DELETED`. |
-| `GET /v1alpha/metrics` | Orchestrator counters (`zmq_events_received`, `prewarm_triggers`, `ttft_suspends`, `stop_grace_suspends`, `idle_transitions`, `state_updates_sent`, `tools_proxied`). |
-| `POST /v1alpha/actors` and `/v1alpha/actors/{atespace}/{actor}/{create,resume,suspend,delete}` | Mounted when `--ate-grpc-endpoint` is configured. |
-| `GET /v1alpha/substrate/stats` | Live actor active, resuming, and suspended residency seconds and RPC counts (mounted with `--ate-grpc-endpoint`). |
+| Listener | Method and path | Description |
+| --- | --- | --- |
+| Proxy (`--listen`) | `* /*` and `CONNECT <host>:<port>` | Drop-in `atenet-router` reverse proxy and `CONNECT` tunnel preserving exact methods, paths, query strings, streaming SSE, headers, and upstream status codes, with `X-Orchestrator-Wake-Wait-Ms` response header. |
+| Admin (`--admin-addr` or `--listen`) | `GET /healthz` | Liveness and readiness status (`{"ok": true, "optimize": ...}`). |
+| Admin (`--admin-addr` or `--listen`) | `POST /v1alpha/sessions/{id}/bind` | Explicitly bind a session ID to `actor_id` (`<atespace>/<actor>`) and `actor_role`. |
+| Admin (`--admin-addr` or `--listen`) | `GET /v1alpha/sessions/{id}` | Inspect tracked session state, actor state, and in-flight counters. |
+| Admin (`--admin-addr` or `--listen`) | `DELETE /v1alpha/sessions/{id}` | Delete the bound Substrate actor and notify `llm-d` with `DELETED`. |
+| Admin (`--admin-addr` or `--listen`) | `GET /v1alpha/metrics` | Orchestrator counters (`zmq_events_received`, `prewarm_triggers`, `ttft_suspends`, `stop_grace_suspends`, `idle_transitions`, `state_updates_sent`, `tools_proxied`). |
+| Admin (`--admin-addr` or `--listen`) | `POST /v1alpha/actors` and `/v1alpha/actors/{atespace}/{actor}/{create,resume,suspend,delete}` | Mounted when `--ate-grpc-endpoint` is configured. |
+| Admin (`--admin-addr` or `--listen`) | `GET /v1alpha/substrate/stats` | Live actor active, resuming, and suspended residency seconds and RPC counts (mounted with `--ate-grpc-endpoint`). |
 
 ## CLI flags
 
@@ -100,7 +116,8 @@ Tool traffic to `atenet-router` supports two modes:
 
 | Flag | Default | Description |
 | --- | --- | --- |
-| `--listen` | `:8090` | HTTP listen address. |
+| `--listen` | `:8090` | HTTP listen address for the drop-in `atenet-router` proxy (and admin routes when `--admin-addr` is empty). |
+| `--admin-addr` | `""` | Optional separate HTTP listen address for orchestrator admin and control routes (`/healthz`, `/v1alpha/sessions/...`, `/v1alpha/metrics`, `/v1alpha/actors/...`). |
 | `--aterouter-url` | `http://127.0.0.1:8091` | Upstream `atenet-router` URL (`https://...` direct mTLS or `http://...` forwarder). |
 | `--aterouter-server-name` | `""` | Optional TLS server name override for `https` `--aterouter-url`. |
 | `--aterouter-cert-file` | `""` | Rotating pod `credential-bundle.pem` for direct mTLS. |
@@ -147,11 +164,12 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o bin/substrate-orchestrator ./c
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o bin/router-forwarder ./cmd/router-forwarder
 ```
 
-Run `substrate-orchestrator` locally against `llm-d` and Agent Substrate:
+Run `substrate-orchestrator` locally as a strict drop-in proxy with a separate admin port:
 
 ```bash
 go run ./cmd/substrate-orchestrator \
 	--listen=:8090 \
+	--admin-addr=:9090 \
 	--aterouter-url=https://atenet-router.ate-system.svc:443 \
 	--aterouter-cert-file=/var/run/ate/credential-bundle.pem \
 	--ate-grpc-endpoint=api.ate-system.svc:443 \

@@ -1,9 +1,9 @@
 // Command substrate-orchestrator runs substrate-llm-orchestrator standalone:
-// an HTTP reverse proxy in front of atenet-router (direct mTLS or scoped
-// ate-system forwarder), an in-process go.ate.dev/substrate v1.0.0 gRPC
-// control-plane bridge with live actor active/resuming/suspended accounting,
-// a pure-Go ZMQ SUB subscriber to llm-d, and a central dual-plane idle
-// lifecycle inferrer.
+// a drop-in HTTP and CONNECT reverse proxy in front of atenet-router (direct
+// mTLS or scoped ate-system forwarder), an in-process go.ate.dev/substrate
+// v1.0.0 gRPC control-plane bridge with live actor active/resuming/suspended
+// accounting, a pure-Go ZMQ SUB subscriber to llm-d, and a central dual-plane
+// idle lifecycle inferrer.
 package main
 
 import (
@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -25,6 +26,7 @@ import (
 )
 
 type orchestratorOptions struct {
+	adminAddr           string
 	aterouterURL        string
 	aterouterServerName string
 	aterouterCertFile   string
@@ -46,6 +48,11 @@ type orchestratorOptions struct {
 	cleanupTimeout      time.Duration
 }
 
+type orchestratorHandlers struct {
+	proxy http.Handler
+	admin http.Handler
+}
+
 func parseSuspendMode(raw string) (ateapi.DurabilityMode, error) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "", "sync", "synchronous":
@@ -58,7 +65,7 @@ func parseSuspendMode(raw string) (ateapi.DurabilityMode, error) {
 	}
 }
 
-func buildOrchestratorHandler(ctx context.Context, opts orchestratorOptions) (http.Handler, func(), error) {
+func buildOrchestratorHandlers(ctx context.Context, opts orchestratorOptions) (orchestratorHandlers, func(), error) {
 	var cleanups []func()
 	runCleanups := func() {
 		for i := len(cleanups) - 1; i >= 0; i-- {
@@ -73,7 +80,7 @@ func buildOrchestratorHandler(ctx context.Context, opts orchestratorOptions) (ht
 		CertFile:   opts.aterouterCertFile,
 	})
 	if err != nil {
-		return nil, nil, fmt.Errorf("configure aterouter transport: %w", err)
+		return orchestratorHandlers{}, nil, fmt.Errorf("configure aterouter transport: %w", err)
 	}
 	httpClient := &http.Client{Transport: rt}
 
@@ -83,7 +90,7 @@ func buildOrchestratorHandler(ctx context.Context, opts orchestratorOptions) (ht
 	if strings.TrimSpace(opts.ateGRPCEndpoint) != "" {
 		suspendMode, err := parseSuspendMode(opts.ateSuspendMode)
 		if err != nil {
-			return nil, nil, err
+			return orchestratorHandlers{}, nil, err
 		}
 		ateClient, err := substrate.DialATEClient(substrate.ATEClientConfig{
 			Endpoint:        opts.ateGRPCEndpoint,
@@ -95,7 +102,7 @@ func buildOrchestratorHandler(ctx context.Context, opts orchestratorOptions) (ht
 			SuspendMode:     suspendMode,
 		})
 		if err != nil {
-			return nil, nil, fmt.Errorf("dial ate-system gRPC: %w", err)
+			return orchestratorHandlers{}, nil, fmt.Errorf("dial ate-system gRPC: %w", err)
 		}
 		cleanups = append(cleanups, func() {
 			if err := ateClient.CleanupActors(ctx, opts.cleanupTimeout); err != nil {
@@ -107,7 +114,7 @@ func buildOrchestratorHandler(ctx context.Context, opts orchestratorOptions) (ht
 		bridge, err = substrate.NewATEHTTPBridge(ateClient)
 		if err != nil {
 			runCleanups()
-			return nil, nil, err
+			return orchestratorHandlers{}, nil, err
 		}
 
 		// Start an in-process loopback server for Orchestrator -> ATEHTTPBridge calls
@@ -116,7 +123,7 @@ func buildOrchestratorHandler(ctx context.Context, opts orchestratorOptions) (ht
 			lis, err := net.Listen("tcp", "127.0.0.1:0")
 			if err != nil {
 				runCleanups()
-				return nil, nil, fmt.Errorf("listen in-process ATEHTTPBridge: %w", err)
+				return orchestratorHandlers{}, nil, fmt.Errorf("listen in-process ATEHTTPBridge: %w", err)
 			}
 			bridgeSrv := &http.Server{
 				Handler:           bridge,
@@ -148,29 +155,62 @@ func buildOrchestratorHandler(ctx context.Context, opts orchestratorOptions) (ht
 	})
 	if err != nil {
 		runCleanups()
-		return nil, nil, err
+		return orchestratorHandlers{}, nil, err
 	}
 	if err := orch.Start(ctx); err != nil {
 		runCleanups()
-		return nil, nil, err
+		return orchestratorHandlers{}, nil, err
 	}
 	cleanups = append(cleanups, orch.Close)
+
+	// When --admin-addr is configured, separate data-plane actor proxy traffic
+	// completely from orchestrator control/observability routes so actor paths
+	// such as /healthz or /v1alpha/... never collide with orchestrator routes.
+	if strings.TrimSpace(opts.adminAddr) != "" {
+		adminMux := http.NewServeMux()
+		if bridge != nil {
+			adminMux.Handle("/v1alpha/actors", bridge)
+			adminMux.Handle("/v1alpha/actors/", bridge)
+			adminMux.Handle("/v1alpha/substrate/stats", bridge)
+		}
+		adminMux.Handle("/", orch.AdminHandler())
+		return orchestratorHandlers{
+			proxy: orch.ProxyHandler(),
+			admin: adminMux,
+		}, runCleanups, nil
+	}
 
 	rootMux := http.NewServeMux()
 	if bridge != nil {
 		// Expose Substrate actor lifecycle and active/resuming/suspended stats
-		// directly on the orchestrator port alongside tool proxy and session APIs.
+		// alongside the single-port proxy and session APIs.
 		rootMux.Handle("/v1alpha/actors", bridge)
 		rootMux.Handle("/v1alpha/actors/", bridge)
 		rootMux.Handle("/v1alpha/substrate/stats", bridge)
 	}
-	rootMux.Handle("/", orch)
+	rootMux.Handle("/", orch.Handler())
 
-	return rootMux, runCleanups, nil
+	singlePort := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodConnect {
+			orch.ProxyHandler().ServeHTTP(w, r)
+			return
+		}
+		rootMux.ServeHTTP(w, r)
+	})
+	return orchestratorHandlers{proxy: singlePort}, runCleanups, nil
+}
+
+func buildOrchestratorHandler(ctx context.Context, opts orchestratorOptions) (http.Handler, func(), error) {
+	handlers, cleanup, err := buildOrchestratorHandlers(ctx, opts)
+	if err != nil {
+		return nil, nil, err
+	}
+	return handlers.proxy, cleanup, nil
 }
 
 func main() {
-	listenAddr := flag.String("listen", ":8090", "HTTP listen address for tool proxy, session control, and Substrate bridge")
+	listenAddr := flag.String("listen", ":8090", "HTTP listen address for drop-in atenet-router proxy (and admin routes when --admin-addr is empty)")
+	adminAddr := flag.String("admin-addr", "", "Optional separate HTTP listen address for orchestrator admin/control routes (/healthz, /v1alpha/sessions/..., /v1alpha/metrics, /v1alpha/actors/...)")
 	aterouterURL := flag.String("aterouter-url", "http://127.0.0.1:8091", "Upstream atenet-router base URL (https://atenet-router.ate-system.svc:443 or http:// forwarder)")
 	aterouterServerName := flag.String("aterouter-server-name", "", "TLS server name for https --aterouter-url (defaults to URL host)")
 	aterouterCertFile := flag.String("aterouter-cert-file", "", "Rotating pod credential-bundle.pem for direct mTLS against https://atenet-router")
@@ -195,7 +235,8 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	handler, cleanup, err := buildOrchestratorHandler(ctx, orchestratorOptions{
+	handlers, cleanup, err := buildOrchestratorHandlers(ctx, orchestratorOptions{
+		adminAddr:           *adminAddr,
 		aterouterURL:        *aterouterURL,
 		aterouterServerName: *aterouterServerName,
 		aterouterCertFile:   *aterouterCertFile,
@@ -222,23 +263,76 @@ func main() {
 	}
 	defer cleanup()
 
-	srv := &http.Server{
+	proxyLis, err := net.Listen("tcp", *listenAddr)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "listen %s: %v\n", *listenAddr, err)
+		os.Exit(1)
+	}
+	proxySrv := &http.Server{
 		Addr:              *listenAddr,
-		Handler:           handler,
+		Handler:           handlers.proxy,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
+	var (
+		adminLis net.Listener
+		adminSrv *http.Server
+	)
+	if handlers.admin != nil {
+		adminLis, err = net.Listen("tcp", *adminAddr)
+		if err != nil {
+			_ = proxyLis.Close()
+			fmt.Fprintf(os.Stderr, "listen admin %s: %v\n", *adminAddr, err)
+			os.Exit(1)
+		}
+		adminSrv = &http.Server{
+			Addr:              *adminAddr,
+			Handler:           handlers.admin,
+			ReadHeaderTimeout: 10 * time.Second,
+		}
+	}
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 2)
+
+	if adminSrv != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := adminSrv.Serve(adminLis); err != nil && err != http.ErrServerClosed {
+				errCh <- fmt.Errorf("admin server error: %w", err)
+			}
+		}()
+	}
+
+	wg.Add(1)
 	go func() {
-		<-ctx.Done()
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = srv.Shutdown(shutdownCtx)
+		defer wg.Done()
+		if err := proxySrv.Serve(proxyLis); err != nil && err != http.ErrServerClosed {
+			errCh <- fmt.Errorf("proxy server error: %w", err)
+		}
 	}()
 
-	fmt.Printf("substrate-orchestrator listening on %s (aterouter=%s ate_grpc=%q llmd_router=%s zmq_sub=%s optimize=%v)\n",
-		*listenAddr, *aterouterURL, *ateGRPCEndpoint, *llmdRouterURL, *zmqPubAddr, *optimize)
-	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-		fmt.Fprintf(os.Stderr, "http server error: %v\n", err)
+	fmt.Printf("substrate-orchestrator listening on %s (admin=%q aterouter=%s ate_grpc=%q llmd_router=%s zmq_sub=%s optimize=%v)\n",
+		*listenAddr, *adminAddr, *aterouterURL, *ateGRPCEndpoint, *llmdRouterURL, *zmqPubAddr, *optimize)
+
+	var runErr error
+	select {
+	case <-ctx.Done():
+	case runErr = <-errCh:
+		stop()
+	}
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = proxySrv.Shutdown(shutdownCtx)
+	if adminSrv != nil {
+		_ = adminSrv.Shutdown(shutdownCtx)
+	}
+	wg.Wait()
+
+	if runErr != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", runErr)
 		os.Exit(1)
 	}
 }

@@ -11,12 +11,14 @@ import (
 	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
+	"io"
 	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -259,5 +261,84 @@ func TestBuildOrchestratorHandlerWithLiveATEGRPCAndMTLS(t *testing.T) {
 	ctrl.mu.Unlock()
 	if remaining != 0 {
 		t.Fatalf("expected 0 remaining actors after cleanup, got %d", remaining)
+	}
+}
+
+func TestBuildOrchestratorHandlersSeparateAdminAddrZeroCollision(t *testing.T) {
+	aterouter := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"from":"actor","method":"`+r.Method+`","path":"`+r.URL.Path+`","target":"`+r.Header.Get(protocol.HeaderTargetActor)+`"}`)
+	}))
+	defer aterouter.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	handlers, cleanup, err := buildOrchestratorHandlers(ctx, orchestratorOptions{
+		adminAddr:    ":9090",
+		aterouterURL: aterouter.URL,
+		optimize:     false,
+		timeScale:    1.0,
+	})
+	if err != nil {
+		t.Fatalf("buildOrchestratorHandlers: %v", err)
+	}
+	defer cleanup()
+
+	if handlers.admin == nil {
+		t.Fatal("expected non-nil admin handler when adminAddr is set")
+	}
+
+	proxySrv := httptest.NewServer(handlers.proxy)
+	defer proxySrv.Close()
+	adminSrv := httptest.NewServer(handlers.admin)
+	defer adminSrv.Close()
+
+	// 1. Actor's own /healthz proxies cleanly through the data-plane port without collision.
+	reqHealthz, _ := http.NewRequest(http.MethodGet, proxySrv.URL+"/healthz", nil)
+	reqHealthz.Header.Set(protocol.HeaderTargetActor, "default/app-1")
+	respHealthz, err := http.DefaultClient.Do(reqHealthz)
+	if err != nil {
+		t.Fatalf("proxy GET /healthz: %v", err)
+	}
+	bodyHealthz, _ := io.ReadAll(respHealthz.Body)
+	respHealthz.Body.Close()
+	if respHealthz.StatusCode != http.StatusOK || !strings.Contains(string(bodyHealthz), `"from":"actor"`) {
+		t.Fatalf("proxy /healthz = %d %q, want actor response", respHealthz.StatusCode, bodyHealthz)
+	}
+
+	// 2. Arbitrary POST /execute without X-Session-Id proxies cleanly through data-plane port.
+	reqExec, _ := http.NewRequest(http.MethodPost, proxySrv.URL+"/execute", strings.NewReader(`{"cmd":"pwd"}`))
+	reqExec.Host = "app-1.default.actor.local"
+	respExec, err := http.DefaultClient.Do(reqExec)
+	if err != nil {
+		t.Fatalf("proxy POST /execute: %v", err)
+	}
+	bodyExec, _ := io.ReadAll(respExec.Body)
+	respExec.Body.Close()
+	if respExec.StatusCode != http.StatusOK || !strings.Contains(string(bodyExec), `"target":"default/app-1"`) {
+		t.Fatalf("proxy /execute = %d %q, want forwarded target default/app-1", respExec.StatusCode, bodyExec)
+	}
+
+	// 3. Orchestrator /healthz and /v1alpha/metrics live cleanly on the admin port.
+	aHealth, err := http.Get(adminSrv.URL + "/healthz")
+	if err != nil {
+		t.Fatalf("admin GET /healthz: %v", err)
+	}
+	aBody, _ := io.ReadAll(aHealth.Body)
+	aHealth.Body.Close()
+	if aHealth.StatusCode != http.StatusOK || !strings.Contains(string(aBody), `"ok":true`) {
+		t.Fatalf("admin /healthz = %d %q, want orchestrator healthz", aHealth.StatusCode, aBody)
+	}
+
+	aMetrics, err := http.Get(adminSrv.URL + "/v1alpha/metrics")
+	if err != nil {
+		t.Fatalf("admin GET /v1alpha/metrics: %v", err)
+	}
+	mBody, _ := io.ReadAll(aMetrics.Body)
+	aMetrics.Body.Close()
+	if aMetrics.StatusCode != http.StatusOK || !strings.Contains(string(mBody), `"tools_proxied":2`) {
+		t.Fatalf("admin /v1alpha/metrics = %d %q, want tools_proxied:2", aMetrics.StatusCode, mBody)
 	}
 }

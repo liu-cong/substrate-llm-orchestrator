@@ -26,6 +26,9 @@ spec:
     - name: http
       port: 8090
       targetPort: 8090
+    - name: admin
+      port: 9090
+      targetPort: 9090
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -53,6 +56,7 @@ spec:
           image: ghcr.io/liu-cong/substrate-orchestrator:latest
           args:
             - "--listen=:8090"
+            - "--admin-addr=:9090"
             - "--aterouter-url=$(ATEROUTER_URL)"
             - "--aterouter-cert-file=$(ATEROUTER_CERT_FILE)"
             - "--ate-grpc-endpoint=api.ate-system.svc:443"
@@ -89,16 +93,18 @@ spec:
           ports:
             - name: http
               containerPort: 8090
+            - name: admin
+              containerPort: 9090
           readinessProbe:
             httpGet:
               path: /healthz
-              port: 8090
+              port: 9090
             initialDelaySeconds: 2
             periodSeconds: 5
           livenessProbe:
             httpGet:
               path: /healthz
-              port: 8090
+              port: 9090
             initialDelaySeconds: 5
             periodSeconds: 15
           resources:
