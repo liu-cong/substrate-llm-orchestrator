@@ -1,0 +1,829 @@
+package orchestrator
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	zmq4 "github.com/go-zeromq/zmq4"
+
+	"github.com/liu-cong/substrate-llm-orchestrator/pkg/protocol"
+)
+
+type recordedStateUpdate struct {
+	SessionID string
+	Req       protocol.SessionStateUpdateRequest
+}
+
+type fakeLLMD struct {
+	mu      sync.Mutex
+	updates []recordedStateUpdate
+}
+
+func (f *fakeLLMD) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost || !strings.HasPrefix(r.URL.Path, "/v1alpha/sessions/") || !strings.HasSuffix(r.URL.Path, "/state") {
+		http.Error(w, "not found", http.StatusNotFound)
+		return
+	}
+	sid := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/v1alpha/sessions/"), "/state")
+	var req protocol.SessionStateUpdateRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if err := req.Validate(); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	f.mu.Lock()
+	f.updates = append(f.updates, recordedStateUpdate{SessionID: sid, Req: req})
+	f.mu.Unlock()
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(protocol.SessionStateUpdateResponse{
+		SessionID: sid,
+		State:     req.State,
+	})
+}
+
+func (f *fakeLLMD) UpdatesFor(sessionID string) []protocol.SessionStateUpdateRequest {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []protocol.SessionStateUpdateRequest
+	for _, u := range f.updates {
+		if u.SessionID == sessionID {
+			out = append(out, u.Req)
+		}
+	}
+	return out
+}
+
+func (f *fakeLLMD) TotalUpdates() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.updates)
+}
+
+type fakeActorRecord struct {
+	state protocol.ActorState
+	role  protocol.ActorRole
+}
+
+type fakeSubstrate struct {
+	mu           sync.Mutex
+	actors       map[string]*fakeActorRecord
+	suspendDelay time.Duration
+	resumeDelay  time.Duration
+	suspendCount int64
+	resumeCount  int64
+	deleteCount  int64
+	lastHeaders  http.Header
+	lastBody     []byte
+}
+
+func newFakeSubstrate(suspendDelay, resumeDelay time.Duration) *fakeSubstrate {
+	return &fakeSubstrate{
+		actors:       make(map[string]*fakeActorRecord),
+		suspendDelay: suspendDelay,
+		resumeDelay:  resumeDelay,
+	}
+}
+
+func (s *fakeSubstrate) setActor(ref protocol.ActorRef, role protocol.ActorRole, state protocol.ActorState) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.actors[ref.String()] = &fakeActorRecord{state: state, role: role}
+}
+
+func (s *fakeSubstrate) actorState(actorID string) protocol.ActorState {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if rec, ok := s.actors[actorID]; ok {
+		return rec.state
+	}
+	return ""
+}
+
+func (s *fakeSubstrate) counts() (suspends, resumes, deletes int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.suspendCount, s.resumeCount, s.deleteCount
+}
+
+func (s *fakeSubstrate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/v1alpha/tools/exec" && r.Method == http.MethodPost {
+		body, _ := io.ReadAll(r.Body)
+		var toolReq protocol.ToolExecRequest
+		_ = json.Unmarshal(body, &toolReq)
+		actorID := r.Header.Get(protocol.HeaderTargetActor)
+
+		s.mu.Lock()
+		s.lastHeaders = r.Header.Clone()
+		s.lastBody = append([]byte(nil), body...)
+		rec, ok := s.actors[actorID]
+		wasRunning := ok && rec.state == protocol.ActorStateRunning
+		delay := s.resumeDelay
+		s.mu.Unlock()
+
+		wakeWaitMs := 0.0
+		if !wasRunning {
+			start := time.Now()
+			if delay > 0 {
+				time.Sleep(delay)
+			}
+			wakeWaitMs = float64(time.Since(start).Microseconds()) / 1000.0
+			s.mu.Lock()
+			if rec, ok := s.actors[actorID]; ok {
+				rec.state = protocol.ActorStateRunning
+			}
+			s.mu.Unlock()
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(protocol.ToolExecResponse{
+			SessionID:      r.Header.Get(protocol.HeaderSessionID),
+			ActorID:        actorID,
+			ToolName:       toolReq.ToolName,
+			WakeWaitMs:     wakeWaitMs,
+			ExecDurationMs: toolReq.DurationMs,
+			ActorState:     protocol.ActorStateRunning,
+			PreWarmed:      wasRunning,
+		})
+		return
+	}
+
+	if strings.HasPrefix(r.URL.Path, "/v1alpha/actors/") {
+		trimmed := strings.Trim(strings.TrimPrefix(r.URL.Path, "/v1alpha/actors/"), "/")
+		parts := strings.Split(trimmed, "/")
+		if len(parts) == 2 && r.Method == http.MethodDelete {
+			actorID := parts[0] + "/" + parts[1]
+			s.mu.Lock()
+			if rec, ok := s.actors[actorID]; ok {
+				rec.state = protocol.ActorStateDeleted
+			}
+			s.deleteCount++
+			s.mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]string{"actor_id": actorID, "status": "deleted"})
+			return
+		}
+		if len(parts) == 3 && r.Method == http.MethodPost {
+			actorID := parts[0] + "/" + parts[1]
+			action := parts[2]
+			switch action {
+			case "suspend":
+				if s.suspendDelay > 0 {
+					time.Sleep(s.suspendDelay)
+				}
+				s.mu.Lock()
+				rec, ok := s.actors[actorID]
+				if !ok {
+					rec = &fakeActorRecord{}
+					s.actors[actorID] = rec
+				}
+				rec.state = protocol.ActorStateSuspended
+				s.suspendCount++
+				s.mu.Unlock()
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{"actor_id": actorID, "state": protocol.ActorStateSuspended})
+				return
+			case "resume":
+				if s.resumeDelay > 0 {
+					time.Sleep(s.resumeDelay)
+				}
+				s.mu.Lock()
+				rec, ok := s.actors[actorID]
+				if !ok {
+					rec = &fakeActorRecord{}
+					s.actors[actorID] = rec
+				}
+				rec.state = protocol.ActorStateRunning
+				s.resumeCount++
+				s.mu.Unlock()
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{"actor_id": actorID, "state": protocol.ActorStateRunning})
+				return
+			}
+		}
+	}
+
+	http.Error(w, "not found", http.StatusNotFound)
+}
+
+type testStack struct {
+	pub     zmq4.Socket
+	pubAddr string
+	llmd    *fakeLLMD
+	sub     *fakeSubstrate
+	orch    *Orchestrator
+	llmdSrv *httptest.Server
+	subSrv  *httptest.Server
+	orchSrv *httptest.Server
+	cancel  context.CancelFunc
+}
+
+func newTestStack(
+	t *testing.T,
+	timeScale float64,
+	optimize bool,
+	stopGrace time.Duration,
+	idleTimeout time.Duration,
+	suspendDelay time.Duration,
+	resumeDelay time.Duration,
+) *testStack {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+
+	pub := zmq4.NewPub(ctx)
+	if err := pub.Listen("tcp://127.0.0.1:0"); err != nil {
+		cancel()
+		t.Fatalf("zmq pub listen: %v", err)
+	}
+	pubAddr := "tcp://" + pub.Addr().String()
+
+	llmd := &fakeLLMD{}
+	llmdSrv := httptest.NewServer(llmd)
+
+	sub := newFakeSubstrate(suspendDelay, resumeDelay)
+	subSrv := httptest.NewServer(sub)
+
+	orch, err := New(Config{
+		AterouterURL:    subSrv.URL,
+		AteAPIURL:       subSrv.URL,
+		LLMDRouterURL:   llmdSrv.URL,
+		ZMQPubAddr:      pubAddr,
+		OptimizeEnabled: optimize,
+		TimeScale:       timeScale,
+		BreakEvenTTFTMs: 1000.0,
+		StopGraceWindow: stopGrace,
+		IdleTimeout:     idleTimeout,
+		IdleSweepEvery:  idleTimeout / 10,
+	})
+	if err != nil {
+		subSrv.Close()
+		llmdSrv.Close()
+		_ = pub.Close()
+		cancel()
+		t.Fatalf("orchestrator.New: %v", err)
+	}
+	if err := orch.Start(ctx); err != nil {
+		t.Fatalf("orch.Start: %v", err)
+	}
+	if err := orch.WaitReady(ctx); err != nil {
+		t.Fatalf("orch.WaitReady: %v", err)
+	}
+	if optimize {
+		waitForZMQSubscriber(t, ctx, pub, protocol.ZMQTopicSessionEvents)
+	}
+	orchSrv := httptest.NewServer(orch)
+
+	st := &testStack{
+		pub:     pub,
+		pubAddr: pubAddr,
+		llmd:    llmd,
+		sub:     sub,
+		orch:    orch,
+		llmdSrv: llmdSrv,
+		subSrv:  subSrv,
+		orchSrv: orchSrv,
+		cancel:  cancel,
+	}
+	t.Cleanup(func() {
+		orchSrv.Close()
+		orch.Close()
+		subSrv.Close()
+		llmdSrv.Close()
+		_ = pub.Close()
+		cancel()
+	})
+	return st
+}
+
+func waitForZMQSubscriber(t *testing.T, ctx context.Context, pub zmq4.Socket, topic string) {
+	t.Helper()
+	tp, ok := pub.(zmq4.Topics)
+	if !ok {
+		return
+	}
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		for _, subTopic := range tp.Topics() {
+			if subTopic == topic || subTopic == "" {
+				return
+			}
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("timed out waiting for ZMQ subscriber on %s", topic)
+		case <-ticker.C:
+		}
+	}
+}
+
+func (st *testStack) publishEvent(t *testing.T, ev protocol.SessionEvent) {
+	t.Helper()
+	if ev.Timestamp.IsZero() {
+		ev.Timestamp = time.Now().UTC()
+	}
+	raw, err := json.Marshal(ev)
+	if err != nil {
+		t.Fatalf("marshal event: %v", err)
+	}
+	msg := zmq4.NewMsgFrom([]byte(protocol.ZMQTopicSessionEvents), raw)
+	if err := st.pub.Send(msg); err != nil {
+		t.Fatalf("zmq send: %v", err)
+	}
+}
+
+func waitUntil(t *testing.T, timeout time.Duration, desc string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", desc)
+}
+
+func TestOrchestratorPrewarmOverlapAndToolProxy(t *testing.T) {
+	st := newTestStack(t, 50.0, true, 1500*time.Millisecond, 10*time.Minute, 0, 5*time.Millisecond)
+
+	ref := protocol.ActorRef{Atespace: "prod", Actor: "tool-1"}
+	st.sub.setActor(ref, protocol.ActorRoleToolExecutor, protocol.ActorStateSuspended)
+	if err := st.orch.BindSession("sess-prewarm", ref, protocol.ActorRoleToolExecutor); err != nil {
+		t.Fatalf("BindSession: %v", err)
+	}
+	st.orch.mu.Lock()
+	st.orch.sessions["sess-prewarm"].actorState = protocol.ActorStateSuspended
+	st.orch.mu.Unlock()
+
+	// Publish REQUEST_ADMITTED (short TTFT) then Token-1 TOOL_CALL_DETECTED over ZMQ.
+	st.publishEvent(t, protocol.SessionEvent{
+		EventType:       protocol.EventRequestAdmitted,
+		SessionID:       "sess-prewarm",
+		State:           protocol.SessionStateRunning,
+		EstimatedTTFTMs: 250.0,
+	})
+	st.publishEvent(t, protocol.SessionEvent{
+		EventType:        protocol.EventToolCallDetected,
+		SessionID:        "sess-prewarm",
+		State:            protocol.SessionStateActing,
+		ToolCallDetected: true,
+		ToolName:         "run_tests",
+	})
+	st.publishEvent(t, protocol.SessionEvent{
+		EventType:    protocol.EventTurnCompleted,
+		SessionID:    "sess-prewarm",
+		State:        protocol.SessionStateActing,
+		FinishReason: "tool_calls",
+	})
+
+	// Wait for Token-1 async pre-warm to finish overlapping decode.
+	waitUntil(t, 2*time.Second, "pre-warm resume to complete", func() bool {
+		return st.sub.actorState(ref.String()) == protocol.ActorStateRunning && st.orch.Metrics().PrewarmTriggers >= 1
+	})
+
+	// Proxy the tool call through substrate-llm-orchestrator.
+	toolBody, _ := json.Marshal(protocol.ToolExecRequest{
+		ToolName:   "run_tests",
+		DurationMs: 12000,
+	})
+	toolReq, _ := http.NewRequest(http.MethodPost, st.orchSrv.URL+"/v1alpha/tools/exec", bytes.NewReader(toolBody))
+	toolReq.Header.Set(protocol.HeaderSessionID, "sess-prewarm")
+	toolReq.Header.Set(protocol.HeaderTargetActor, ref.String())
+	toolReq.Header.Set(protocol.HeaderActorRole, string(protocol.ActorRoleToolExecutor))
+	toolReq.Header.Set(protocol.HeaderToolDurationHintMs, "12000")
+
+	toolResp, err := http.DefaultClient.Do(toolReq)
+	if err != nil {
+		t.Fatalf("tool exec: %v", err)
+	}
+	defer toolResp.Body.Close()
+	if toolResp.StatusCode != http.StatusOK {
+		t.Fatalf("tool exec status = %d", toolResp.StatusCode)
+	}
+	var res protocol.ToolExecResponse
+	if err := json.NewDecoder(toolResp.Body).Decode(&res); err != nil {
+		t.Fatalf("decode tool response: %v", err)
+	}
+	if !res.PreWarmed || res.WakeWaitMs > 20.0 {
+		t.Fatalf("expected actor pre-warmed with ~0ms wake wait, got PreWarmed=%v WakeWaitMs=%.2f", res.PreWarmed, res.WakeWaitMs)
+	}
+
+	// Async ACTING state update with 12000ms hint must arrive at llm-d and be accounted.
+	waitUntil(t, 2*time.Second, "ACTING state update on llm-d", func() bool {
+		if st.orch.Metrics().StateUpdatesSent < 1 {
+			return false
+		}
+		for _, u := range st.llmd.UpdatesFor("sess-prewarm") {
+			if u.State == protocol.SessionStateActing && u.ToolDurationHintMs == 12000 && u.ToolName == "run_tests" {
+				return true
+			}
+		}
+		return false
+	})
+
+	om := st.orch.Metrics()
+	if om.PrewarmTriggers < 1 || om.ToolsProxied != 1 || om.StateUpdatesSent < 1 {
+		t.Fatalf("unexpected orchestrator metrics: %+v", om)
+	}
+}
+
+func TestOrchestratorTTFTSuspendAndRoleIsolation(t *testing.T) {
+	st := newTestStack(t, 100.0, true, 1500*time.Millisecond, 10*time.Minute, 0, 0)
+
+	refTool := protocol.ActorRef{Atespace: "prod", Actor: "exec-1"}
+	st.sub.setActor(refTool, protocol.ActorRoleToolExecutor, protocol.ActorStateRunning)
+	_ = st.orch.BindSession("sess-long-ttft", refTool, protocol.ActorRoleToolExecutor)
+
+	refInActor := protocol.ActorRef{Atespace: "prod", Actor: "agent-1"}
+	st.sub.setActor(refInActor, protocol.ActorRoleInActorAgent, protocol.ActorStateRunning)
+	_ = st.orch.BindSession("sess-in-actor", refInActor, protocol.ActorRoleInActorAgent)
+
+	for _, sid := range []string{"sess-long-ttft", "sess-in-actor"} {
+		st.publishEvent(t, protocol.SessionEvent{
+			EventType:       protocol.EventRequestAdmitted,
+			SessionID:       sid,
+			State:           protocol.SessionStateRunning,
+			EstimatedTTFTMs: 3000.0, // > 1000ms BreakEvenTTFTMs
+		})
+	}
+
+	waitUntil(t, 2*time.Second, "tool-executor TTFT suspend", func() bool {
+		return st.sub.actorState(refTool.String()) == protocol.ActorStateSuspended &&
+			st.orch.Metrics().ZMQEventsReceived >= 2
+	})
+
+	if got := st.sub.actorState(refTool.String()); got != protocol.ActorStateSuspended {
+		t.Fatalf("tool-executor actor state = %q, want SUSPENDED after >1s TTFT", got)
+	}
+	if got := st.sub.actorState(refInActor.String()); got != protocol.ActorStateRunning {
+		t.Fatalf("in-actor-agent actor state = %q, want RUNNING (must not be suspended during LLM TTFT)", got)
+	}
+}
+
+func TestCentralIdleInferrerDualPlaneSync(t *testing.T) {
+	st := newTestStack(t, 200.0, true, 1500*time.Millisecond, 6*time.Second, 0, 0)
+
+	ref := protocol.ActorRef{Atespace: "prod", Actor: "agent-idle"}
+	st.sub.setActor(ref, protocol.ActorRoleInActorAgent, protocol.ActorStateRunning)
+	_ = st.orch.BindSession("sess-idle", ref, protocol.ActorRoleInActorAgent)
+
+	st.publishEvent(t, protocol.SessionEvent{
+		EventType:       protocol.EventRequestAdmitted,
+		SessionID:       "sess-idle",
+		State:           protocol.SessionStateRunning,
+		EstimatedTTFTMs: 300.0,
+	})
+	st.publishEvent(t, protocol.SessionEvent{
+		EventType:    protocol.EventTurnCompleted,
+		SessionID:    "sess-idle",
+		State:        protocol.SessionStateRunning,
+		FinishReason: "stop",
+	})
+
+	waitUntil(t, 3*time.Second, "dual-plane IDLE sync", func() bool {
+		snap, ok := st.orch.SessionInfo("sess-idle")
+		if !ok || snap.State != protocol.SessionStateIdle {
+			return false
+		}
+		if st.sub.actorState(ref.String()) != protocol.ActorStateSuspended {
+			return false
+		}
+		for _, u := range st.llmd.UpdatesFor("sess-idle") {
+			if u.State == protocol.SessionStateIdle && u.Source == "central-idle-inferrer" {
+				return true
+			}
+		}
+		return false
+	})
+}
+
+func TestControlModeDisablesOptimizationsButProxiesCleanly(t *testing.T) {
+	st := newTestStack(t, 100.0, false, 1500*time.Millisecond, 4*time.Second, 0, 0)
+
+	ref := protocol.ActorRef{Atespace: "prod", Actor: "ctrl-1"}
+	st.sub.setActor(ref, protocol.ActorRoleToolExecutor, protocol.ActorStateRunning)
+
+	toolBody, _ := json.Marshal(protocol.ToolExecRequest{
+		ToolName:   "read_file",
+		DurationMs: 1000,
+	})
+	toolReq, _ := http.NewRequest(http.MethodPost, st.orchSrv.URL+"/v1alpha/tools/exec", bytes.NewReader(toolBody))
+	toolReq.Header.Set(protocol.HeaderSessionID, "sess-ctrl")
+	toolReq.Header.Set(protocol.HeaderTargetActor, ref.String())
+	toolReq.Header.Set(protocol.HeaderActorRole, string(protocol.ActorRoleToolExecutor))
+	toolReq.Header.Set(protocol.HeaderToolDurationHintMs, "1000")
+
+	resp, err := http.DefaultClient.Do(toolReq)
+	if err != nil {
+		t.Fatalf("control proxy tool exec: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("control proxy status = %d, want 200", resp.StatusCode)
+	}
+
+	om := st.orch.Metrics()
+	suspends, resumes, deletes := st.sub.counts()
+	if om.ToolsProxied != 1 || om.ZMQEventsReceived != 0 || om.StateUpdatesSent != 0 ||
+		st.llmd.TotalUpdates() != 0 || suspends != 0 || resumes != 0 || deletes != 0 {
+		t.Fatalf("expected control mode zero signals/updates/ateapi calls, got orch=%+v llmdUpdates=%d ate=(%d,%d,%d)",
+			om, st.llmd.TotalUpdates(), suspends, resumes, deletes)
+	}
+}
+
+func TestOrchestratorStopGraceSuspendAndDeleteSync(t *testing.T) {
+	st := newTestStack(t, 100.0, true, 1500*time.Millisecond, 10*time.Minute, 0, 0)
+
+	ref := protocol.ActorRef{Atespace: "prod", Actor: "grace-1"}
+	st.sub.setActor(ref, protocol.ActorRoleToolExecutor, protocol.ActorStateRunning)
+	_ = st.orch.BindSession("sess-grace", ref, protocol.ActorRoleToolExecutor)
+
+	// Short TTFT turn finishing with finish_reason="stop".
+	st.publishEvent(t, protocol.SessionEvent{
+		EventType:       protocol.EventRequestAdmitted,
+		SessionID:       "sess-grace",
+		State:           protocol.SessionStateRunning,
+		EstimatedTTFTMs: 200.0,
+	})
+	st.publishEvent(t, protocol.SessionEvent{
+		EventType:    protocol.EventTurnCompleted,
+		SessionID:    "sess-grace",
+		State:        protocol.SessionStateRunning,
+		FinishReason: "stop",
+	})
+
+	waitUntil(t, 2*time.Second, "stop-grace suspend", func() bool {
+		return st.sub.actorState(ref.String()) == protocol.ActorStateSuspended &&
+			st.orch.Metrics().StopGraceSuspends >= 1
+	})
+
+	// Short post-stop pause must NOT emit IDLE to llm-d before IdleTimeout fires.
+	for _, u := range st.llmd.UpdatesFor("sess-grace") {
+		if u.State == protocol.SessionStateIdle {
+			t.Fatalf("unexpected IDLE update during short stop-grace pause: %+v", u)
+		}
+	}
+
+	// Explicit DELETE /v1alpha/sessions/sess-grace must delete actor and notify llm-d.
+	delReq, _ := http.NewRequest(http.MethodDelete, st.orchSrv.URL+"/v1alpha/sessions/sess-grace", nil)
+	delResp, err := http.DefaultClient.Do(delReq)
+	if err != nil {
+		t.Fatalf("DELETE session: %v", err)
+	}
+	delResp.Body.Close()
+	if delResp.StatusCode != http.StatusOK {
+		t.Fatalf("DELETE status = %d, want 200", delResp.StatusCode)
+	}
+
+	if got := st.sub.actorState(ref.String()); got != protocol.ActorStateDeleted {
+		t.Fatalf("actor state after DELETE = %q, want DELETED", got)
+	}
+	foundDeleted := false
+	for _, u := range st.llmd.UpdatesFor("sess-grace") {
+		if u.State == protocol.SessionStateDeleted && u.Source == "orchestrator-delete" {
+			foundDeleted = true
+		}
+	}
+	if !foundDeleted {
+		t.Fatalf("expected DELETED state update on llm-d, got %+v", st.llmd.UpdatesFor("sess-grace"))
+	}
+}
+
+func TestCentralIdleInferrerDemotesKVAfterTTFTActorSuspend(t *testing.T) {
+	// Even when a tool-executor actor was already suspended during TTFT, the
+	// central idle inferrer must still transition the session to IDLE after
+	// IdleTimeout and notify llm-d so both planes converge cleanly.
+	st := newTestStack(t, 200.0, true, 1500*time.Millisecond, 6*time.Second, 0, 0)
+
+	ref := protocol.ActorRef{Atespace: "prod", Actor: "ttft-stop-1"}
+	st.sub.setActor(ref, protocol.ActorRoleToolExecutor, protocol.ActorStateRunning)
+	_ = st.orch.BindSession("sess-ttft-stop", ref, protocol.ActorRoleToolExecutor)
+
+	st.publishEvent(t, protocol.SessionEvent{
+		EventType:       protocol.EventRequestAdmitted,
+		SessionID:       "sess-ttft-stop",
+		State:           protocol.SessionStateRunning,
+		EstimatedTTFTMs: 2500.0, // > 1000ms break-even triggers TTFT suspend
+	})
+	st.publishEvent(t, protocol.SessionEvent{
+		EventType:    protocol.EventTurnCompleted,
+		SessionID:    "sess-ttft-stop",
+		State:        protocol.SessionStateRunning,
+		FinishReason: "stop",
+	})
+
+	waitUntil(t, 3*time.Second, "IDLE sync after TTFT actor suspend", func() bool {
+		snap, ok := st.orch.SessionInfo("sess-ttft-stop")
+		if !ok || snap.State != protocol.SessionStateIdle {
+			return false
+		}
+		if st.sub.actorState(ref.String()) != protocol.ActorStateSuspended {
+			return false
+		}
+		for _, u := range st.llmd.UpdatesFor("sess-ttft-stop") {
+			if u.State == protocol.SessionStateIdle {
+				return true
+			}
+		}
+		return false
+	})
+}
+
+func TestOrchestratorInFlightSuspendDoesNotDropSubsequentPrewarm(t *testing.T) {
+	// Configure a 40ms suspendDelay and 15ms wall stopGrace so Turn 2's Token-1
+	// pre-warm arrives strictly mid-suspend and must linearize behind it.
+	st := newTestStack(t, 10.0, true, 150*time.Millisecond, 10*time.Minute, 40*time.Millisecond, 20*time.Millisecond)
+
+	ref := protocol.ActorRef{Atespace: "prod", Actor: "race-1"}
+	st.sub.setActor(ref, protocol.ActorRoleToolExecutor, protocol.ActorStateRunning)
+	if err := st.orch.BindSession("sess-race", ref, protocol.ActorRoleToolExecutor); err != nil {
+		t.Fatalf("BindSession: %v", err)
+	}
+
+	// Turn 1 finishes with finish_reason="stop", arming stopGraceTimer (15ms wall).
+	st.publishEvent(t, protocol.SessionEvent{
+		EventType:       protocol.EventRequestAdmitted,
+		SessionID:       "sess-race",
+		State:           protocol.SessionStateRunning,
+		EstimatedTTFTMs: 50.0,
+	})
+	st.publishEvent(t, protocol.SessionEvent{
+		EventType:    protocol.EventTurnCompleted,
+		SessionID:    "sess-race",
+		State:        protocol.SessionStateRunning,
+		FinishReason: "stop",
+	})
+
+	// Wait until stopGraceTimer fires and callAteSuspend is actively in-flight.
+	waitUntil(t, time.Second, "stop-grace suspend to enter in-flight state", func() bool {
+		st.orch.mu.Lock()
+		defer st.orch.mu.Unlock()
+		return st.orch.sessions["sess-race"].suspendDone != nil
+	})
+
+	// Turn 2 arrives while callAteSuspend is still in-flight and emits a tool call.
+	st.publishEvent(t, protocol.SessionEvent{
+		EventType:       protocol.EventRequestAdmitted,
+		SessionID:       "sess-race",
+		State:           protocol.SessionStateRunning,
+		EstimatedTTFTMs: 600.0,
+	})
+	st.publishEvent(t, protocol.SessionEvent{
+		EventType:        protocol.EventToolCallDetected,
+		SessionID:        "sess-race",
+		State:            protocol.SessionStateActing,
+		ToolCallDetected: true,
+		ToolName:         "run_tests",
+	})
+	st.publishEvent(t, protocol.SessionEvent{
+		EventType:    protocol.EventTurnCompleted,
+		SessionID:    "sess-race",
+		State:        protocol.SessionStateActing,
+		FinishReason: "tool_calls",
+	})
+
+	// Wait for the linearized suspend -> pre-warm resume sequence to finish.
+	waitUntil(t, 2*time.Second, "mid-suspend Token-1 pre-warm to finish", func() bool {
+		suspends, resumes, _ := st.sub.counts()
+		return suspends >= 1 && resumes >= 1 && st.sub.actorState(ref.String()) == protocol.ActorStateRunning
+	})
+
+	const wantArgs = `{"target":"./pkg/...","race":true}`
+	toolBody, _ := json.Marshal(protocol.ToolExecRequest{
+		ToolName:   "run_tests",
+		DurationMs: 100,
+		Arguments:  wantArgs,
+	})
+	toolReq, _ := http.NewRequest(http.MethodPost, st.orchSrv.URL+"/v1alpha/tools/exec", bytes.NewReader(toolBody))
+	toolReq.Header.Set(protocol.HeaderSessionID, "sess-race")
+	toolReq.Header.Set(protocol.HeaderTargetActor, ref.String())
+	toolReq.Header.Set(protocol.HeaderActorRole, string(protocol.ActorRoleToolExecutor))
+	toolReq.Header.Set(protocol.HeaderToolDurationHintMs, "100")
+	toolResp, err := http.DefaultClient.Do(toolReq)
+	if err != nil {
+		t.Fatalf("tool exec: %v", err)
+	}
+	defer toolResp.Body.Close()
+	var res protocol.ToolExecResponse
+	if err := json.NewDecoder(toolResp.Body).Decode(&res); err != nil {
+		t.Fatalf("decode tool response: %v", err)
+	}
+	if !res.PreWarmed || res.WakeWaitMs > 20.0 {
+		t.Fatalf("in-flight suspend desynced actorState and dropped Token-1 prewarm: PreWarmed=%v WakeWaitMs=%.2f",
+			res.PreWarmed, res.WakeWaitMs)
+	}
+}
+
+func TestOrchestratorToolProxyHeaderBodyForwardingAndMidSuspendResume(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	var (
+		mu         sync.Mutex
+		gotHeaders http.Header
+		gotBody    []byte
+	)
+	aterouter := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		gotHeaders = r.Header.Clone()
+		gotBody, _ = io.ReadAll(r.Body)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(protocol.ToolExecResponse{
+			SessionID:  r.Header.Get(protocol.HeaderSessionID),
+			ActorID:    r.Header.Get(protocol.HeaderTargetActor),
+			ToolName:   "grep_code",
+			ActorState: protocol.ActorStateRunning,
+			PreWarmed:  true,
+		})
+	}))
+	defer aterouter.Close()
+
+	ateapi := newFakeSubstrate(30*time.Millisecond, 10*time.Millisecond)
+	ateapiSrv := httptest.NewServer(ateapi)
+	defer ateapiSrv.Close()
+
+	ref := protocol.ActorRef{Atespace: "team-x", Actor: "exec-9"}
+	ateapi.setActor(ref, protocol.ActorRoleToolExecutor, protocol.ActorStateRunning)
+
+	orch, err := New(Config{
+		AterouterURL:    aterouter.URL,
+		AteAPIURL:       ateapiSrv.URL,
+		OptimizeEnabled: true,
+		TimeScale:       10.0,
+		IdleTimeout:     10 * time.Minute,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := orch.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer orch.Close()
+	if err := orch.BindSession("sess-hdr", ref, protocol.ActorRoleToolExecutor); err != nil {
+		t.Fatalf("BindSession: %v", err)
+	}
+
+	// Trigger an in-flight TTFT suspend, then immediately invoke handleToolExecProxy
+	// before the suspend finishes: orchestrator must wait for suspend, call ateapi
+	// ResumeActor itself, and forward exact headers and body to aterouter.
+	orch.handleSessionEvent(ctx, protocol.SessionEvent{
+		EventType:       protocol.EventRequestAdmitted,
+		SessionID:       "sess-hdr",
+		State:           protocol.SessionStateRunning,
+		Timestamp:       time.Now().UTC(),
+		EstimatedTTFTMs: 2500.0,
+	})
+
+	orchSrv := httptest.NewServer(orch)
+	defer orchSrv.Close()
+
+	rawToolBody := []byte(`{"tool_name":"grep_code","duration_ms":250,"arguments":"{\"pattern\":\"SessionEvent\"}"}`)
+	req, _ := http.NewRequest(http.MethodPost, orchSrv.URL+"/v1alpha/tools/exec", bytes.NewReader(rawToolBody))
+	req.Header.Set(protocol.HeaderSessionID, "sess-hdr")
+	req.Header.Set(protocol.HeaderTargetActor, ref.String())
+	req.Header.Set(protocol.HeaderActorRole, string(protocol.ActorRoleToolExecutor))
+	req.Header.Set(protocol.HeaderToolDurationHintMs, "250")
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("POST /v1alpha/tools/exec: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+
+	// Verify ateapi executed both the in-flight SuspendActor and the subsequent ResumeActor.
+	suspends, resumes, _ := ateapi.counts()
+	if suspends != 1 || resumes != 1 {
+		t.Fatalf("expected suspendCount=1 and resumeCount=1 on mid-suspend tool arrival, got (%d, %d)", suspends, resumes)
+	}
+	if got := ateapi.actorState(ref.String()); got != protocol.ActorStateRunning {
+		t.Fatalf("actor state = %q, want RUNNING", got)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if gotHeaders.Get(protocol.HeaderSessionID) != "sess-hdr" ||
+		gotHeaders.Get(protocol.HeaderTargetActor) != ref.String() ||
+		gotHeaders.Get(protocol.HeaderActorRole) != string(protocol.ActorRoleToolExecutor) ||
+		gotHeaders.Get(protocol.HeaderToolDurationHintMs) != "250" {
+		t.Fatalf("orchestrator dropped standardized headers: %+v", gotHeaders)
+	}
+	if !bytes.Equal(gotBody, rawToolBody) {
+		t.Fatalf("orchestrator mutated forwarded body: got %s, want %s", gotBody, rawToolBody)
+	}
+}
