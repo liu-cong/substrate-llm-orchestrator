@@ -1424,3 +1424,177 @@ func TestProxyHandlerZeroCollisionWithActorHealthz(t *testing.T) {
 		t.Fatalf("admin /healthz = %d %q, want orchestrator healthz", aResp.StatusCode, aBody)
 	}
 }
+
+func TestDropInProxyHTTPConnectPipelinedBytesPortPrecedenceAndResetTeardown(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	var (
+		mu             sync.Mutex
+		gotConnectHost string
+		gotTargetActor string
+	)
+	triggerReset := make(chan struct{})
+
+	upstreamLis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen upstream: %v", err)
+	}
+	defer upstreamLis.Close()
+
+	go func() {
+		for {
+			conn, err := upstreamLis.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				br := bufio.NewReader(c)
+				req, err := http.ReadRequest(br)
+				if err != nil {
+					return
+				}
+				mu.Lock()
+				gotConnectHost = req.Host
+				gotTargetActor = req.Header.Get(protocol.HeaderTargetActor)
+				mu.Unlock()
+
+				if req.Header.Get("X-Mode") == "reset" {
+					_, _ = io.WriteString(c, "HTTP/1.1 200 Connection Established\r\n\r\n")
+					select {
+					case <-triggerReset:
+					case <-ctx.Done():
+						return
+					}
+					if tcpConn, ok := c.(*net.TCPConn); ok {
+						_ = tcpConn.SetLinger(0)
+					}
+					return
+				}
+
+				// Write 200 response AND server-first banner in a single write so upReader buffers it.
+				_, _ = io.WriteString(c, "HTTP/1.1 200 Connection Established\r\n\r\nserver-banner\n")
+				line, err := br.ReadString('\n')
+				if err != nil {
+					return
+				}
+				_, _ = io.WriteString(c, "got:"+line)
+			}(conn)
+		}
+	}()
+
+	orch, err := New(Config{
+		AterouterURL:    "http://" + upstreamLis.Addr().String(),
+		OptimizeEnabled: false,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := orch.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer orch.Close()
+
+	orchSrv := httptest.NewServer(orch.ProxyHandler())
+	defer orchSrv.Close()
+
+	t.Run("preserves pipelined client and server-first buffered bytes and header port", func(t *testing.T) {
+		conn, err := net.DialTimeout("tcp", orchSrv.Listener.Addr().String(), 2*time.Second)
+		if err != nil {
+			t.Fatalf("dial orchestrator: %v", err)
+		}
+		defer conn.Close()
+
+		// Send CONNECT headers AND pipelined client payload in one write so Hijack's
+		// clientBuf.Reader buffers "pipelined-client\n". Also supply explicit :9090 in
+		// Ate-Target-Actor overriding :80 in CONNECT host.
+		reqAndPayload := "CONNECT tunnel-2:80 HTTP/1.1\r\n" +
+			"Host: tunnel-2:80\r\n" +
+			"Ate-Target-Actor: prod/tunnel-2:9090\r\n\r\n" +
+			"pipelined-client\n"
+		if _, err := io.WriteString(conn, reqAndPayload); err != nil {
+			t.Fatalf("write pipelined CONNECT: %v", err)
+		}
+
+		br := bufio.NewReader(conn)
+		resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
+		if err != nil {
+			t.Fatalf("read CONNECT response: %v", err)
+		}
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("CONNECT status = %d, want 200", resp.StatusCode)
+		}
+
+		banner, err := br.ReadString('\n')
+		if err != nil {
+			t.Fatalf("read server-first banner: %v", err)
+		}
+		if banner != "server-banner\n" {
+			t.Fatalf("server banner = %q, want %q", banner, "server-banner\n")
+		}
+
+		echo, err := br.ReadString('\n')
+		if err != nil {
+			t.Fatalf("read pipelined echo: %v", err)
+		}
+		if echo != "got:pipelined-client\n" {
+			t.Fatalf("pipelined echo = %q, want %q", echo, "got:pipelined-client\n")
+		}
+
+		mu.Lock()
+		h, target := gotConnectHost, gotTargetActor
+		mu.Unlock()
+		if h != "tunnel-2:9090" {
+			t.Fatalf("upstream CONNECT host = %q, want tunnel-2:9090", h)
+		}
+		if target != "prod/tunnel-2" {
+			t.Fatalf("upstream Ate-Target-Actor = %q, want prod/tunnel-2", target)
+		}
+	})
+
+	t.Run("upstream TCP reset tears down idle client tunnel and releases InFlightTools", func(t *testing.T) {
+		conn, err := net.DialTimeout("tcp", orchSrv.Listener.Addr().String(), 2*time.Second)
+		if err != nil {
+			t.Fatalf("dial orchestrator: %v", err)
+		}
+		defer conn.Close()
+
+		connectReq := "CONNECT tunnel-reset:9090 HTTP/1.1\r\n" +
+			"Host: tunnel-reset:9090\r\n" +
+			"Ate-Target-Actor: prod/tunnel-reset\r\n" +
+			"X-Session-Id: sess-reset\r\n" +
+			"X-Mode: reset\r\n\r\n"
+		if _, err := io.WriteString(conn, connectReq); err != nil {
+			t.Fatalf("write CONNECT: %v", err)
+		}
+		br := bufio.NewReader(conn)
+		resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
+		if err != nil {
+			t.Fatalf("read CONNECT response: %v", err)
+		}
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("CONNECT status = %d, want 200", resp.StatusCode)
+		}
+
+		// Trigger upstream TCP RST only after client received 200, while keeping
+		// client conn open and idle; upstream reset alone must unblock both proxy
+		// goroutines and release InFlightTools back to 0.
+		close(triggerReset)
+		waitUntil(t, 2*time.Second, "InFlightTools released after upstream reset", func() bool {
+			snap, ok := orch.SessionInfo("sess-reset")
+			return ok && snap.InFlightTools == 0
+		})
+	})
+
+	t.Run("resolveConnectAuthority handles bracketed IPv6 without double brackets", func(t *testing.T) {
+		req := &http.Request{Method: http.MethodConnect, Host: "[::1]"}
+		got := resolveConnectAuthority(req, protocol.TargetActor{
+			Ref:  protocol.ActorRef{Atespace: "prod", Actor: "v6-1"},
+			Port: 9090,
+		})
+		if got != "[::1]:9090" {
+			t.Fatalf("resolveConnectAuthority([::1], 9090) = %q, want [::1]:9090", got)
+		}
+	})
+}

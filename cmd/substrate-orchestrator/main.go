@@ -208,6 +208,122 @@ func buildOrchestratorHandler(ctx context.Context, opts orchestratorOptions) (ht
 	return handlers.proxy, cleanup, nil
 }
 
+func shutdownServer(ctx context.Context, srv *http.Server) {
+	if srv == nil {
+		return
+	}
+	if err := srv.Shutdown(ctx); err != nil {
+		_ = srv.Close()
+	}
+}
+
+func serveOrchestrator(
+	ctx context.Context,
+	cancelParent func(),
+	proxyLis net.Listener,
+	adminLis net.Listener,
+	handlers orchestratorHandlers,
+	shutdownTimeout time.Duration,
+) error {
+	proxySrv := &http.Server{
+		Addr:              proxyLis.Addr().String(),
+		Handler:           handlers.proxy,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	var adminSrv *http.Server
+	if handlers.admin != nil && adminLis != nil {
+		adminSrv = &http.Server{
+			Addr:              adminLis.Addr().String(),
+			Handler:           handlers.admin,
+			ReadHeaderTimeout: 10 * time.Second,
+		}
+	}
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 2)
+
+	if adminSrv != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := adminSrv.Serve(adminLis); err != nil && err != http.ErrServerClosed {
+				errCh <- fmt.Errorf("admin server error: %w", err)
+			}
+		}()
+	}
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if err := proxySrv.Serve(proxyLis); err != nil && err != http.ErrServerClosed {
+			errCh <- fmt.Errorf("proxy server error: %w", err)
+		}
+	}()
+
+	var runErr error
+	select {
+	case <-ctx.Done():
+	case runErr = <-errCh:
+		if cancelParent != nil {
+			cancelParent()
+		}
+	}
+
+	if shutdownTimeout <= 0 {
+		shutdownTimeout = 5 * time.Second
+	}
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+	defer cancel()
+
+	var shutWG sync.WaitGroup
+	shutWG.Add(1)
+	go func() {
+		defer shutWG.Done()
+		shutdownServer(shutdownCtx, proxySrv)
+	}()
+	if adminSrv != nil {
+		shutWG.Add(1)
+		go func() {
+			defer shutWG.Done()
+			shutdownServer(shutdownCtx, adminSrv)
+		}()
+	}
+	shutWG.Wait()
+	wg.Wait()
+	return runErr
+}
+
+func run(ctx context.Context, stop func(), listenAddr string, opts orchestratorOptions) error {
+	listenAddr = strings.TrimSpace(listenAddr)
+	opts.adminAddr = strings.TrimSpace(opts.adminAddr)
+
+	handlers, cleanup, err := buildOrchestratorHandlers(ctx, opts)
+	if err != nil {
+		return fmt.Errorf("start substrate-orchestrator: %w", err)
+	}
+	defer cleanup()
+
+	proxyLis, err := net.Listen("tcp", listenAddr)
+	if err != nil {
+		return fmt.Errorf("listen %s: %w", listenAddr, err)
+	}
+
+	var adminLis net.Listener
+	if handlers.admin != nil {
+		adminLis, err = net.Listen("tcp", opts.adminAddr)
+		if err != nil {
+			_ = proxyLis.Close()
+			return fmt.Errorf("listen admin %s: %w", opts.adminAddr, err)
+		}
+	}
+
+	fmt.Printf("substrate-orchestrator listening on %s (admin=%q aterouter=%s ate_grpc=%q llmd_router=%s zmq_sub=%s optimize=%v)\n",
+		listenAddr, opts.adminAddr, opts.aterouterURL, opts.ateGRPCEndpoint, opts.llmdRouterURL, opts.zmqPubAddr, opts.optimize)
+
+	return serveOrchestrator(ctx, stop, proxyLis, adminLis, handlers, 5*time.Second)
+}
+
 func main() {
 	listenAddr := flag.String("listen", ":8090", "HTTP listen address for drop-in atenet-router proxy (and admin routes when --admin-addr is empty)")
 	adminAddr := flag.String("admin-addr", "", "Optional separate HTTP listen address for orchestrator admin/control routes (/healthz, /v1alpha/sessions/..., /v1alpha/metrics, /v1alpha/actors/...)")
@@ -235,7 +351,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	handlers, cleanup, err := buildOrchestratorHandlers(ctx, orchestratorOptions{
+	if err := run(ctx, stop, *listenAddr, orchestratorOptions{
 		adminAddr:           *adminAddr,
 		aterouterURL:        *aterouterURL,
 		aterouterServerName: *aterouterServerName,
@@ -256,83 +372,8 @@ func main() {
 		stopGrace:           *stopGrace,
 		idleTimeout:         *idleTimeout,
 		cleanupTimeout:      *cleanupTimeout,
-	})
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "start substrate-orchestrator: %v\n", err)
-		os.Exit(1)
-	}
-	defer cleanup()
-
-	proxyLis, err := net.Listen("tcp", *listenAddr)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "listen %s: %v\n", *listenAddr, err)
-		os.Exit(1)
-	}
-	proxySrv := &http.Server{
-		Addr:              *listenAddr,
-		Handler:           handlers.proxy,
-		ReadHeaderTimeout: 10 * time.Second,
-	}
-
-	var (
-		adminLis net.Listener
-		adminSrv *http.Server
-	)
-	if handlers.admin != nil {
-		adminLis, err = net.Listen("tcp", *adminAddr)
-		if err != nil {
-			_ = proxyLis.Close()
-			fmt.Fprintf(os.Stderr, "listen admin %s: %v\n", *adminAddr, err)
-			os.Exit(1)
-		}
-		adminSrv = &http.Server{
-			Addr:              *adminAddr,
-			Handler:           handlers.admin,
-			ReadHeaderTimeout: 10 * time.Second,
-		}
-	}
-
-	var wg sync.WaitGroup
-	errCh := make(chan error, 2)
-
-	if adminSrv != nil {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			if err := adminSrv.Serve(adminLis); err != nil && err != http.ErrServerClosed {
-				errCh <- fmt.Errorf("admin server error: %w", err)
-			}
-		}()
-	}
-
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		if err := proxySrv.Serve(proxyLis); err != nil && err != http.ErrServerClosed {
-			errCh <- fmt.Errorf("proxy server error: %w", err)
-		}
-	}()
-
-	fmt.Printf("substrate-orchestrator listening on %s (admin=%q aterouter=%s ate_grpc=%q llmd_router=%s zmq_sub=%s optimize=%v)\n",
-		*listenAddr, *adminAddr, *aterouterURL, *ateGRPCEndpoint, *llmdRouterURL, *zmqPubAddr, *optimize)
-
-	var runErr error
-	select {
-	case <-ctx.Done():
-	case runErr = <-errCh:
-		stop()
-	}
-
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	_ = proxySrv.Shutdown(shutdownCtx)
-	if adminSrv != nil {
-		_ = adminSrv.Shutdown(shutdownCtx)
-	}
-	wg.Wait()
-
-	if runErr != nil {
-		fmt.Fprintf(os.Stderr, "%v\n", runErr)
+	}); err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", err)
 		os.Exit(1)
 	}
 }

@@ -217,27 +217,61 @@ func (o *Orchestrator) handleConnectProxy(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	closeBoth := func() {
+		_ = clientConn.Close()
+		_ = upstreamConn.Close()
+	}
+
 	var wg sync.WaitGroup
 	wg.Add(2)
 	copyHalf := func(dst net.Conn, src io.Reader) {
 		defer wg.Done()
-		_, _ = io.Copy(dst, src)
-		if cw, ok := dst.(interface{ CloseWrite() error }); ok {
-			_ = cw.CloseWrite()
+		if _, err := io.Copy(dst, src); err != nil {
+			closeBoth()
+			return
 		}
+		if cw, ok := dst.(interface{ CloseWrite() error }); ok {
+			if err := cw.CloseWrite(); err != nil {
+				closeBoth()
+			}
+			return
+		}
+		closeBoth()
 	}
 	go copyHalf(upstreamConn, clientBuf.Reader)
 	go copyHalf(clientConn, upReader)
 	wg.Wait()
 }
 
+func sessionLastActivity(s *sessionRecord) time.Time {
+	if s.lastToolActivity.After(s.lastLLMActivity) {
+		return s.lastToolActivity
+	}
+	return s.lastLLMActivity
+}
+
 func (o *Orchestrator) findSessionByActorLocked(ref protocol.ActorRef) *sessionRecord {
 	var best *sessionRecord
+	inferredID := ref.String()
 	for _, s := range o.sessions {
 		if s.state.IsTerminal() || s.actorRef != ref {
 			continue
 		}
-		if best == nil || (s.sessionID != ref.String() && best.sessionID == ref.String()) {
+		if best == nil {
+			best = s
+			continue
+		}
+		sExplicit := s.sessionID != inferredID
+		bestExplicit := best.sessionID != inferredID
+		if sExplicit != bestExplicit {
+			if sExplicit {
+				best = s
+			}
+			continue
+		}
+		sAct := sessionLastActivity(s)
+		bestAct := sessionLastActivity(best)
+		if sAct.After(bestAct) || (sAct.Equal(bestAct) && s.sessionID < best.sessionID) {
 			best = s
 		}
 	}
@@ -438,18 +472,23 @@ func resolveConnectAuthority(r *http.Request, target protocol.TargetActor) strin
 	if authority == "" && r.URL != nil {
 		authority = strings.TrimSpace(r.URL.Host)
 	}
-	if _, _, err := net.SplitHostPort(authority); err == nil {
-		return authority
-	}
-	port := target.Port
-	if port == 0 {
-		port = 80
-	}
 	host := authority
+	portStr := ""
+	if h, p, err := net.SplitHostPort(authority); err == nil {
+		host = h
+		portStr = p
+	} else if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		host = strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
+	}
 	if host == "" {
 		host = target.Ref.Actor
 	}
-	return net.JoinHostPort(host, strconv.Itoa(port))
+	if target.Port != 0 {
+		portStr = strconv.Itoa(target.Port)
+	} else if portStr == "" {
+		portStr = "80"
+	}
+	return net.JoinHostPort(host, portStr)
 }
 
 func peekToolName(r *http.Request) string {

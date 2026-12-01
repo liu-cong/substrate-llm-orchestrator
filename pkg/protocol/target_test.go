@@ -155,6 +155,41 @@ func TestResolveTargetActorAndProxyMeta(t *testing.T) {
 		}
 	})
 
+	t.Run("CONNECT with IPv6 authority and Ate-Target-Actor header", func(t *testing.T) {
+		req := &http.Request{
+			Method: http.MethodConnect,
+			Host:   "[::1]:9090",
+			URL:    &url.URL{Host: "[::1]:9090"},
+			Header: http.Header{HeaderTargetActor: []string{"team-a/actor-1"}},
+		}
+		got, err := ResolveTargetActor(req)
+		if err != nil {
+			t.Fatalf("ResolveTargetActor CONNECT IPv6 error = %v", err)
+		}
+		want := TargetActor{Ref: ActorRef{Atespace: "team-a", Actor: "actor-1"}, Port: 9090}
+		if got != want {
+			t.Fatalf("got %+v, want %+v", got, want)
+		}
+
+		reqBadIPv6 := &http.Request{
+			Method: http.MethodConnect,
+			Host:   "[::1]",
+			Header: http.Header{HeaderTargetActor: []string{"team-a/actor-1"}},
+		}
+		if _, err := ResolveTargetActor(reqBadIPv6); err == nil {
+			t.Fatal("expected error for bracketed IPv6 CONNECT authority without port")
+		}
+
+		reqBadPort := &http.Request{
+			Method: http.MethodConnect,
+			Host:   "[::1]:70000",
+			Header: http.Header{HeaderTargetActor: []string{"team-a/actor-1"}},
+		}
+		if _, err := ResolveTargetActor(reqBadPort); err == nil {
+			t.Fatal("expected error for out-of-range CONNECT port")
+		}
+	})
+
 	t.Run("ParseProxyRequestMeta allows missing X-Session-Id and X-Actor-Role", func(t *testing.T) {
 		req := &http.Request{
 			Method: http.MethodPost,

@@ -342,3 +342,92 @@ func TestBuildOrchestratorHandlersSeparateAdminAddrZeroCollision(t *testing.T) {
 		t.Fatalf("admin /v1alpha/metrics = %d %q, want tools_proxied:2", aMetrics.StatusCode, mBody)
 	}
 }
+
+func TestServeOrchestratorDualServerGracefulShutdown(t *testing.T) {
+	aterouter := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"from":"actor","target":"`+r.Header.Get(protocol.HeaderTargetActor)+`"}`)
+	}))
+	defer aterouter.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	handlers, cleanup, err := buildOrchestratorHandlers(ctx, orchestratorOptions{
+		adminAddr:    "127.0.0.1:0",
+		aterouterURL: aterouter.URL,
+		optimize:     false,
+		timeScale:    1.0,
+	})
+	if err != nil {
+		cancel()
+		t.Fatalf("buildOrchestratorHandlers: %v", err)
+	}
+	defer cleanup()
+
+	proxyLis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		cancel()
+		t.Fatalf("listen proxy: %v", err)
+	}
+	adminLis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		_ = proxyLis.Close()
+		cancel()
+		t.Fatalf("listen admin: %v", err)
+	}
+
+	proxyAddr := proxyLis.Addr().String()
+	adminAddr := adminLis.Addr().String()
+
+	done := make(chan error, 1)
+	go func() {
+		done <- serveOrchestrator(ctx, cancel, proxyLis, adminLis, handlers, 2*time.Second)
+	}()
+
+	// Verify both listeners are live and cleanly separated.
+	reqProxy, _ := http.NewRequest(http.MethodGet, "http://"+proxyAddr+"/healthz", nil)
+	reqProxy.Header.Set(protocol.HeaderTargetActor, "default/app-1")
+	pResp, err := http.DefaultClient.Do(reqProxy)
+	if err != nil {
+		cancel()
+		t.Fatalf("proxy GET /healthz: %v", err)
+	}
+	pBody, _ := io.ReadAll(pResp.Body)
+	pResp.Body.Close()
+	if pResp.StatusCode != http.StatusOK || !strings.Contains(string(pBody), `"from":"actor"`) {
+		cancel()
+		t.Fatalf("proxy /healthz = %d %q, want actor response", pResp.StatusCode, pBody)
+	}
+
+	aResp, err := http.Get("http://" + adminAddr + "/healthz")
+	if err != nil {
+		cancel()
+		t.Fatalf("admin GET /healthz: %v", err)
+	}
+	aBody, _ := io.ReadAll(aResp.Body)
+	aResp.Body.Close()
+	if aResp.StatusCode != http.StatusOK || !strings.Contains(string(aBody), `"ok":true`) {
+		cancel()
+		t.Fatalf("admin /healthz = %d %q, want orchestrator healthz", aResp.StatusCode, aBody)
+	}
+
+	// Trigger graceful shutdown and confirm both servers exit cleanly and stop listening.
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("serveOrchestrator returned unexpected error: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for dual-server graceful shutdown")
+	}
+
+	if conn, err := net.DialTimeout("tcp", proxyAddr, 200*time.Millisecond); err == nil {
+		_ = conn.Close()
+		t.Fatal("proxy listener still accepting connections after shutdown")
+	}
+	if conn, err := net.DialTimeout("tcp", adminAddr, 200*time.Millisecond); err == nil {
+		_ = conn.Close()
+		t.Fatal("admin listener still accepting connections after shutdown")
+	}
+}
