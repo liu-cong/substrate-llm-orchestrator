@@ -172,20 +172,14 @@ func (a ActorRef) String() string {
 // ParseTargetActor parses and validates an Ate-Target-Actor header value of the
 // form "<atespace>/<actor>".
 func ParseTargetActor(raw string) (ActorRef, error) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return ActorRef{}, errors.New("protocol: empty Ate-Target-Actor header")
+	target, err := ParseTargetActorSpec(raw)
+	if err != nil {
+		return ActorRef{}, err
 	}
-	parts := strings.Split(trimmed, "/")
-	if len(parts) != 2 {
-		return ActorRef{}, fmt.Errorf("protocol: invalid Ate-Target-Actor %q: expected <atespace>/<actor>", raw)
+	if target.Port != 0 {
+		return ActorRef{}, fmt.Errorf("protocol: invalid Ate-Target-Actor %q: expected <atespace>/<actor> without port", raw)
 	}
-	atespace := strings.TrimSpace(parts[0])
-	actor := strings.TrimSpace(parts[1])
-	if atespace == "" || actor == "" || atespace != parts[0] || actor != parts[1] {
-		return ActorRef{}, fmt.Errorf("protocol: invalid Ate-Target-Actor %q: empty or whitespace segment", raw)
-	}
-	return ActorRef{Atespace: atespace, Actor: actor}, nil
+	return target.Ref, nil
 }
 
 // SessionHeaders holds validated boundary headers extracted from an HTTP request.

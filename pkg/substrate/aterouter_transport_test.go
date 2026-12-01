@@ -1,6 +1,7 @@
 package substrate
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -209,6 +210,23 @@ func TestAterouterTransportRotatingMTLSAndHostScoping(t *testing.T) {
 	if string(body2) != "spiffe-client-v2" {
 		t.Fatalf("rotated client CN = %q, want spiffe-client-v2", body2)
 	}
+
+	// Verify DialAterouterContext dials mTLS with the rotated client cert for CONNECT tunnels.
+	u, err := url.Parse(routerSrv.URL)
+	if err != nil {
+		t.Fatalf("parse router URL: %v", err)
+	}
+	dialer, ok := rt.(interface {
+		DialAterouterContext(ctx context.Context, network, addr string) (net.Conn, error)
+	})
+	if !ok {
+		t.Fatalf("expected DialAterouterContext on %T", rt)
+	}
+	conn, err := dialer.DialAterouterContext(context.Background(), "tcp", u.Host)
+	if err != nil {
+		t.Fatalf("DialAterouterContext: %v", err)
+	}
+	_ = conn.Close()
 }
 
 func TestAterouterTransportPlainForwarderModeAndValidation(t *testing.T) {

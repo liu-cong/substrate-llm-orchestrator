@@ -4,11 +4,13 @@
 package substrate
 
 import (
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
@@ -135,6 +137,7 @@ type scopedAterouterTransport struct {
 	targetHost   string
 	routerRT     http.RoundTripper
 	defaultRT    http.RoundTripper
+	tlsConfig    *tls.Config
 }
 
 func (t *scopedAterouterTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -144,6 +147,27 @@ func (t *scopedAterouterTransport) RoundTrip(req *http.Request) (*http.Response,
 		return t.routerRT.RoundTrip(req)
 	}
 	return t.defaultRT.RoundTrip(req)
+}
+
+// DialAterouterContext dials addr over rotating mTLS (using HTTP/1.1 ALPN so
+// HTTP CONNECT upgrades cleanly) when configured for HTTPS atenet-router.
+func (t *scopedAterouterTransport) DialAterouterContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	var d net.Dialer
+	rawConn, err := d.DialContext(ctx, network, addr)
+	if err != nil {
+		return nil, err
+	}
+	if t.tlsConfig == nil {
+		return rawConn, nil
+	}
+	cfg := t.tlsConfig.Clone()
+	cfg.NextProtos = []string{"http/1.1"}
+	tlsConn := tls.Client(rawConn, cfg)
+	if err := tlsConn.HandshakeContext(ctx); err != nil {
+		_ = rawConn.Close()
+		return nil, err
+	}
+	return tlsConn, nil
 }
 
 // NewAterouterTransport builds an http.RoundTripper for atenet-router traffic.
@@ -207,6 +231,7 @@ func NewAterouterTransport(cfg AterouterTransportConfig) (http.RoundTripper, err
 			targetHost:   parsed.Host,
 			routerRT:     mtlsTransport,
 			defaultRT:    basePlain,
+			tlsConfig:    tlsCfg,
 		}, nil
 	default:
 		return nil, fmt.Errorf("substrate: unsupported aterouter scheme %q (want http or https)", parsed.Scheme)
