@@ -1,10 +1,12 @@
 package orchestrator
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -825,5 +827,600 @@ func TestOrchestratorToolProxyHeaderBodyForwardingAndMidSuspendResume(t *testing
 	}
 	if !bytes.Equal(gotBody, rawToolBody) {
 		t.Fatalf("orchestrator mutated forwarded body: got %s, want %s", gotBody, rawToolBody)
+	}
+}
+
+func TestDropInProxyArbitraryMethodsPathsHeadersAndStatusCodes(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	type capturedReq struct {
+		Method   string
+		Path     string
+		RawQuery string
+		Header   http.Header
+		Body     string
+	}
+	var (
+		mu       sync.Mutex
+		captured capturedReq
+	)
+	aterouter := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		captured = capturedReq{
+			Method:   r.Method,
+			Path:     r.URL.Path,
+			RawQuery: r.URL.RawQuery,
+			Header:   r.Header.Clone(),
+			Body:     string(b),
+		}
+		mu.Unlock()
+
+		w.Header().Set("X-Upstream-Echo", r.Method+" "+r.URL.Path)
+		switch r.URL.Path {
+		case "/execute":
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = w.Write([]byte(`{"stdout":"ok","exit_code":0}`))
+		case "/v1/files":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("file-contents"))
+		case "/v1alpha/envs/s1/mcp":
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"ok":true}}`))
+		case "/v1/workspace/main.go":
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			_, _ = w.Write([]byte(`{"error":"syntax error"}`))
+		case "/v1/workspace/tmp.txt":
+			w.WriteHeader(http.StatusNoContent)
+		case "/v1alpha/tools/exec":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"tool_name":"shell","actor_state":"RUNNING"}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer aterouter.Close()
+
+	orch, err := New(Config{
+		AterouterURL:    aterouter.URL,
+		OptimizeEnabled: false,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := orch.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer orch.Close()
+
+	orchSrv := httptest.NewServer(orch.Handler())
+	defer orchSrv.Close()
+
+	cases := []struct {
+		name           string
+		method         string
+		uri            string
+		body           string
+		extraHeaders   map[string]string
+		wantStatus     int
+		wantBody       string
+		wantRawQuery   string
+		wantEchoHeader string
+	}{
+		{
+			name:           "POST /execute (inference-perf#1135)",
+			method:         http.MethodPost,
+			uri:            "/execute",
+			body:           `{"command":"python -c 'print(1)'"}`,
+			extraHeaders:   map[string]string{"X-Custom-Trace": "trace-1135", "Content-Type": "application/json"},
+			wantStatus:     http.StatusAccepted,
+			wantBody:       `{"stdout":"ok","exit_code":0}`,
+			wantEchoHeader: "POST /execute",
+		},
+		{
+			name:           "GET /v1/files with raw query",
+			method:         http.MethodGet,
+			uri:            "/v1/files?path=foo%2Fbar&limit=10",
+			extraHeaders:   map[string]string{"Authorization": "Bearer tok-123"},
+			wantStatus:     http.StatusOK,
+			wantBody:       "file-contents",
+			wantRawQuery:   "path=foo%2Fbar&limit=10",
+			wantEchoHeader: "GET /v1/files",
+		},
+		{
+			name:           "POST /v1alpha/envs/s1/mcp",
+			method:         http.MethodPost,
+			uri:            "/v1alpha/envs/s1/mcp",
+			body:           `{"jsonrpc":"2.0","method":"tools/call","id":1}`,
+			extraHeaders:   map[string]string{"Mcp-Session-Id": "mcp-99"},
+			wantStatus:     http.StatusCreated,
+			wantBody:       `{"jsonrpc":"2.0","id":1,"result":{"ok":true}}`,
+			wantEchoHeader: "POST /v1alpha/envs/s1/mcp",
+		},
+		{
+			name:           "PUT preserves upstream 422",
+			method:         http.MethodPut,
+			uri:            "/v1/workspace/main.go",
+			body:           "package main",
+			wantStatus:     http.StatusUnprocessableEntity,
+			wantBody:       `{"error":"syntax error"}`,
+			wantEchoHeader: "PUT /v1/workspace/main.go",
+		},
+		{
+			name:           "DELETE preserves upstream 204",
+			method:         http.MethodDelete,
+			uri:            "/v1/workspace/tmp.txt",
+			wantStatus:     http.StatusNoContent,
+			wantBody:       "",
+			wantEchoHeader: "DELETE /v1/workspace/tmp.txt",
+		},
+		{
+			name:           "POST /v1alpha/tools/exec backward compatible",
+			method:         http.MethodPost,
+			uri:            "/v1alpha/tools/exec",
+			body:           `{"tool_name":"shell","duration_ms":10}`,
+			wantStatus:     http.StatusOK,
+			wantBody:       `{"tool_name":"shell","actor_state":"RUNNING"}`,
+			wantEchoHeader: "POST /v1alpha/tools/exec",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req, err := http.NewRequest(tc.method, orchSrv.URL+tc.uri, strings.NewReader(tc.body))
+			if err != nil {
+				t.Fatalf("NewRequest: %v", err)
+			}
+			req.Header.Set(protocol.HeaderTargetActor, "team-a/sandbox-1")
+			for k, v := range tc.extraHeaders {
+				req.Header.Set(k, v)
+			}
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatalf("Do: %v", err)
+			}
+			gotBody, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+
+			if resp.StatusCode != tc.wantStatus {
+				t.Fatalf("status = %d, want %d (body=%q)", resp.StatusCode, tc.wantStatus, gotBody)
+			}
+			if string(gotBody) != tc.wantBody {
+				t.Fatalf("body = %q, want %q", gotBody, tc.wantBody)
+			}
+			if got := resp.Header.Get("X-Upstream-Echo"); got != tc.wantEchoHeader {
+				t.Fatalf("X-Upstream-Echo = %q, want %q", got, tc.wantEchoHeader)
+			}
+
+			mu.Lock()
+			got := captured
+			mu.Unlock()
+			if got.Method != tc.method || got.RawQuery != tc.wantRawQuery || got.Body != tc.body {
+				t.Fatalf("upstream received %+v, want method=%s query=%q body=%q", got, tc.method, tc.wantRawQuery, tc.body)
+			}
+			if got.Header.Get(protocol.HeaderTargetActor) != "team-a/sandbox-1" {
+				t.Fatalf("upstream Ate-Target-Actor = %q, want team-a/sandbox-1", got.Header.Get(protocol.HeaderTargetActor))
+			}
+			for k, v := range tc.extraHeaders {
+				if got.Header.Get(k) != v {
+					t.Fatalf("upstream header %s = %q, want %q", k, got.Header.Get(k), v)
+				}
+			}
+		})
+	}
+
+	t.Run("missing target actor returns 400", func(t *testing.T) {
+		resp, err := http.Post(orchSrv.URL+"/execute", "application/json", strings.NewReader(`{}`))
+		if err != nil {
+			t.Fatalf("POST /execute: %v", err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("status = %d, want 400", resp.StatusCode)
+		}
+	})
+
+	t.Run("duplicate Ate-Target-Actor returns 400", func(t *testing.T) {
+		req, _ := http.NewRequest(http.MethodPost, orchSrv.URL+"/execute", strings.NewReader(`{}`))
+		req.Header.Add(protocol.HeaderTargetActor, "team-a/a")
+		req.Header.Add(protocol.HeaderTargetActor, "team-b/b")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("Do: %v", err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("status = %d, want 400", resp.StatusCode)
+		}
+	})
+}
+
+func TestDropInProxyTargetResolutionHeaderPortAndHostSubdomain(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	var (
+		mu          sync.Mutex
+		seenTargets []string
+		seenSids    []string
+	)
+	aterouter := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seenTargets = append(seenTargets, r.Header.Get(protocol.HeaderTargetActor))
+		seenSids = append(seenSids, r.Header.Get(protocol.HeaderSessionID))
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok:" + r.Header.Get(protocol.HeaderTargetActor)))
+	}))
+	defer aterouter.Close()
+
+	ateapi := newFakeSubstrate(0, 5*time.Millisecond)
+	ateapiSrv := httptest.NewServer(ateapi)
+	defer ateapiSrv.Close()
+
+	llmd := &fakeLLMD{}
+	llmdSrv := httptest.NewServer(llmd)
+	defer llmdSrv.Close()
+
+	orch, err := New(Config{
+		AterouterURL:    aterouter.URL,
+		AteAPIURL:       ateapiSrv.URL,
+		LLMDRouterURL:   llmdSrv.URL,
+		OptimizeEnabled: true,
+		IdleTimeout:     10 * time.Minute,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := orch.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer orch.Close()
+
+	// Pre-bind a suspended actor on an explicit session to verify a zero-X-Session-Id
+	// drop-in request still finds the actor's session and invokes ResumeActor.
+	suspendedRef := protocol.ActorRef{Atespace: "team-b", Actor: "actor-2"}
+	ateapi.setActor(suspendedRef, protocol.ActorRoleToolExecutor, protocol.ActorStateSuspended)
+	if err := orch.BindSession("sess-bound", suspendedRef, protocol.ActorRoleToolExecutor); err != nil {
+		t.Fatalf("BindSession: %v", err)
+	}
+	orch.mu.Lock()
+	orch.sessions["sess-bound"].actorState = protocol.ActorStateSuspended
+	orch.mu.Unlock()
+
+	orchSrv := httptest.NewServer(orch.Handler())
+	defer orchSrv.Close()
+
+	// 1. Ate-Target-Actor with :port suffix and NO X-Session-Id.
+	req1, _ := http.NewRequest(http.MethodPost, orchSrv.URL+"/execute", strings.NewReader(`{"cmd":"ls"}`))
+	req1.Header.Set(protocol.HeaderTargetActor, "team-a/actor-1:8080")
+	resp1, err := http.DefaultClient.Do(req1)
+	if err != nil {
+		t.Fatalf("req1: %v", err)
+	}
+	body1, _ := io.ReadAll(resp1.Body)
+	resp1.Body.Close()
+	if resp1.StatusCode != http.StatusOK || string(body1) != "ok:team-a/actor-1" {
+		t.Fatalf("req1 status=%d body=%q", resp1.StatusCode, body1)
+	}
+	if _, ok := orch.SessionInfo("team-a/actor-1"); !ok {
+		t.Fatal("expected inferred session key team-a/actor-1 to be tracked")
+	}
+
+	// 2. Host subdomain fallback without Ate-Target-Actor or X-Session-Id wakes suspended bound actor.
+	req2, _ := http.NewRequest(http.MethodGet, orchSrv.URL+"/status", nil)
+	req2.Host = "actor-2.team-b.actor.local"
+	resp2, err := http.DefaultClient.Do(req2)
+	if err != nil {
+		t.Fatalf("req2: %v", err)
+	}
+	body2, _ := io.ReadAll(resp2.Body)
+	resp2.Body.Close()
+	if resp2.StatusCode != http.StatusOK || string(body2) != "ok:team-b/actor-2" {
+		t.Fatalf("req2 status=%d body=%q", resp2.StatusCode, body2)
+	}
+	_, resumes, _ := ateapi.counts()
+	if resumes != 1 || ateapi.actorState("team-b/actor-2") != protocol.ActorStateRunning {
+		t.Fatalf("expected Host-resolved drop-in request to resume suspended actor, resumes=%d state=%q",
+			resumes, ateapi.actorState("team-b/actor-2"))
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seenTargets) != 2 || seenTargets[0] != "team-a/actor-1" || seenTargets[1] != "team-b/actor-2" {
+		t.Fatalf("unexpected upstream targets: %v", seenTargets)
+	}
+	if seenSids[0] != "" || seenSids[1] != "" {
+		t.Fatalf("proxy must not fabricate X-Session-Id upstream when absent, got %v", seenSids)
+	}
+}
+
+func TestDropInProxyStreamsSSEWithoutBuffering(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	event1Received := make(chan struct{})
+	aterouter := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			http.Error(w, "flusher unsupported", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Cache-Control", "no-cache")
+		w.WriteHeader(http.StatusOK)
+
+		_, _ = io.WriteString(w, "data: chunk-1\n\n")
+		flusher.Flush()
+
+		// Block until client proves it received chunk-1 before chunk-2 is written.
+		select {
+		case <-event1Received:
+		case <-r.Context().Done():
+			return
+		}
+		_, _ = io.WriteString(w, "data: chunk-2\n\n")
+		flusher.Flush()
+	}))
+	defer aterouter.Close()
+
+	orch, err := New(Config{
+		AterouterURL:    aterouter.URL,
+		OptimizeEnabled: false,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := orch.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer orch.Close()
+
+	orchSrv := httptest.NewServer(orch.ProxyHandler())
+	defer orchSrv.Close()
+
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, orchSrv.URL+"/v1alpha/events", nil)
+	req.Header.Set(protocol.HeaderTargetActor, "prod/stream-1")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET SSE: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("SSE status = %d, want 200", resp.StatusCode)
+	}
+	if ct := resp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "text/event-stream") {
+		t.Fatalf("Content-Type = %q, want text/event-stream", ct)
+	}
+
+	reader := bufio.NewReader(resp.Body)
+	line1, err := reader.ReadString('\n')
+	if err != nil {
+		t.Fatalf("read chunk-1: %v", err)
+	}
+	if line1 != "data: chunk-1\n" {
+		t.Fatalf("first SSE line = %q, want %q", line1, "data: chunk-1\n")
+	}
+	// Release upstream to send chunk-2 only after chunk-1 was delivered unbuffered.
+	close(event1Received)
+
+	// Drain blank separator line then read chunk-2.
+	_, _ = reader.ReadString('\n')
+	line2, err := reader.ReadString('\n')
+	if err != nil {
+		t.Fatalf("read chunk-2: %v", err)
+	}
+	if line2 != "data: chunk-2\n" {
+		t.Fatalf("second SSE line = %q, want %q", line2, "data: chunk-2\n")
+	}
+}
+
+func TestDropInProxyHTTPConnectWakeupAndBidirectionalTunnel(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	var (
+		mu             sync.Mutex
+		gotConnectHost string
+		gotTargetActor string
+	)
+	tunnelEntered := make(chan struct{})
+
+	// Mock atenet-router CONNECT listener: validates Ate-Target-Actor and echoes
+	// every received line prefixed with "echo:".
+	upstreamLis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen upstream: %v", err)
+	}
+	defer upstreamLis.Close()
+
+	go func() {
+		for {
+			conn, err := upstreamLis.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				br := bufio.NewReader(c)
+				req, err := http.ReadRequest(br)
+				if err != nil {
+					return
+				}
+				if req.Method != http.MethodConnect {
+					_, _ = io.WriteString(c, "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n")
+					return
+				}
+				mu.Lock()
+				gotConnectHost = req.Host
+				gotTargetActor = req.Header.Get(protocol.HeaderTargetActor)
+				mu.Unlock()
+
+				_, _ = io.WriteString(c, "HTTP/1.1 200 Connection Established\r\n\r\n")
+				select {
+				case <-tunnelEntered:
+				default:
+					close(tunnelEntered)
+				}
+
+				scanner := bufio.NewScanner(br)
+				for scanner.Scan() {
+					_, _ = io.WriteString(c, "echo:"+scanner.Text()+"\n")
+				}
+			}(conn)
+		}
+	}()
+
+	ateapi := newFakeSubstrate(0, 10*time.Millisecond)
+	ateapiSrv := httptest.NewServer(ateapi)
+	defer ateapiSrv.Close()
+
+	ref := protocol.ActorRef{Atespace: "prod", Actor: "tunnel-1"}
+	ateapi.setActor(ref, protocol.ActorRoleToolExecutor, protocol.ActorStateSuspended)
+
+	orch, err := New(Config{
+		AterouterURL:    "http://" + upstreamLis.Addr().String(),
+		AteAPIURL:       ateapiSrv.URL,
+		OptimizeEnabled: true,
+		IdleTimeout:     10 * time.Minute,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := orch.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer orch.Close()
+
+	if err := orch.BindSession("sess-connect", ref, protocol.ActorRoleToolExecutor); err != nil {
+		t.Fatalf("BindSession: %v", err)
+	}
+	orch.mu.Lock()
+	orch.sessions["sess-connect"].actorState = protocol.ActorStateSuspended
+	orch.mu.Unlock()
+
+	orchSrv := httptest.NewServer(orch.Handler())
+	defer orchSrv.Close()
+
+	// Dial orchestrator directly over TCP and issue an HTTP/1.1 CONNECT request
+	// using Host subdomain addressing (no Ate-Target-Actor header) and X-Session-Id.
+	conn, err := net.DialTimeout("tcp", orchSrv.Listener.Addr().String(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial orchestrator: %v", err)
+	}
+	defer conn.Close()
+
+	connectReq := "CONNECT tunnel-1.prod.actor.local:9090 HTTP/1.1\r\n" +
+		"Host: tunnel-1.prod.actor.local:9090\r\n" +
+		"X-Session-Id: sess-connect\r\n\r\n"
+	if _, err := io.WriteString(conn, connectReq); err != nil {
+		t.Fatalf("write CONNECT: %v", err)
+	}
+
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
+	if err != nil {
+		t.Fatalf("read CONNECT response: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("CONNECT status = %d, want 200", resp.StatusCode)
+	}
+
+	<-tunnelEntered
+
+	// Verify suspended actor was woken via ResumeActor and inFlightTools stays 1 while open.
+	_, resumes, _ := ateapi.counts()
+	if resumes != 1 || ateapi.actorState(ref.String()) != protocol.ActorStateRunning {
+		t.Fatalf("expected ResumeActor before CONNECT tunnel, resumes=%d state=%q",
+			resumes, ateapi.actorState(ref.String()))
+	}
+	snapOpen, ok := orch.SessionInfo("sess-connect")
+	if !ok || snapOpen.InFlightTools != 1 {
+		t.Fatalf("expected InFlightTools=1 while CONNECT tunnel open, got %+v", snapOpen)
+	}
+
+	// Verify bidirectional byte piping across the established tunnel.
+	for _, msg := range []string{"hello-actor", "second-frame"} {
+		if _, err := io.WriteString(conn, msg+"\n"); err != nil {
+			t.Fatalf("write tunnel %q: %v", msg, err)
+		}
+		got, err := br.ReadString('\n')
+		if err != nil {
+			t.Fatalf("read tunnel %q: %v", msg, err)
+		}
+		if got != "echo:"+msg+"\n" {
+			t.Fatalf("tunnel echo = %q, want %q", got, "echo:"+msg+"\n")
+		}
+	}
+
+	// Close tunnel and verify InFlightTools returns to 0 cleanly.
+	_ = conn.Close()
+	waitUntil(t, 2*time.Second, "CONNECT tunnel inFlightTools release", func() bool {
+		snap, ok := orch.SessionInfo("sess-connect")
+		return ok && snap.InFlightTools == 0
+	})
+
+	mu.Lock()
+	defer mu.Unlock()
+	if gotConnectHost != "tunnel-1.prod.actor.local:9090" {
+		t.Fatalf("upstream CONNECT host = %q, want tunnel-1.prod.actor.local:9090", gotConnectHost)
+	}
+	if gotTargetActor != "prod/tunnel-1" {
+		t.Fatalf("upstream CONNECT Ate-Target-Actor = %q, want prod/tunnel-1", gotTargetActor)
+	}
+}
+
+func TestProxyHandlerZeroCollisionWithActorHealthz(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	aterouter := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"source":"actor","path":"`+r.URL.Path+`","target":"`+r.Header.Get(protocol.HeaderTargetActor)+`"}`)
+	}))
+	defer aterouter.Close()
+
+	orch, err := New(Config{
+		AterouterURL:    aterouter.URL,
+		OptimizeEnabled: false,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := orch.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer orch.Close()
+
+	proxySrv := httptest.NewServer(orch.ProxyHandler())
+	defer proxySrv.Close()
+	adminSrv := httptest.NewServer(orch.AdminHandler())
+	defer adminSrv.Close()
+
+	// Proxy server forwards /healthz directly to the actor without colliding with orchestrator /healthz.
+	req, _ := http.NewRequest(http.MethodGet, proxySrv.URL+"/healthz", nil)
+	req.Header.Set(protocol.HeaderTargetActor, "prod/web-1")
+	pResp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("proxy GET /healthz: %v", err)
+	}
+	pBody, _ := io.ReadAll(pResp.Body)
+	pResp.Body.Close()
+	if pResp.StatusCode != http.StatusOK || !strings.Contains(string(pBody), `"source":"actor"`) {
+		t.Fatalf("proxy /healthz = %d %q, want actor response", pResp.StatusCode, pBody)
+	}
+
+	// Admin server serves orchestrator's own /healthz and /v1alpha/metrics.
+	aResp, err := http.Get(adminSrv.URL + "/healthz")
+	if err != nil {
+		t.Fatalf("admin GET /healthz: %v", err)
+	}
+	aBody, _ := io.ReadAll(aResp.Body)
+	aResp.Body.Close()
+	if aResp.StatusCode != http.StatusOK || !strings.Contains(string(aBody), `"ok":true`) {
+		t.Fatalf("admin /healthz = %d %q, want orchestrator healthz", aResp.StatusCode, aBody)
 	}
 }

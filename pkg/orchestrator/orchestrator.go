@@ -12,6 +12,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httputil"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -133,11 +135,15 @@ type Orchestrator struct {
 	stateUpdatesSent  int64
 	toolsProxied      int64
 
-	runCtx    context.Context
-	runCancel context.CancelFunc
-	wg        sync.WaitGroup
-	subReady  chan struct{}
-	mux       *http.ServeMux
+	runCtx          context.Context
+	runCancel       context.CancelFunc
+	wg              sync.WaitGroup
+	subReady        chan struct{}
+	upstreamURL     *url.URL
+	reverseProxy    *httputil.ReverseProxy
+	proxyHandler    http.Handler
+	adminMux        *http.ServeMux
+	combinedHandler http.Handler
 }
 
 // New validates cfg and creates an Orchestrator. Call Start(ctx) to launch the
@@ -147,22 +153,42 @@ func New(cfg Config) (*Orchestrator, error) {
 	if err != nil {
 		return nil, err
 	}
+	upstreamURL, err := url.Parse(cfg.AterouterURL)
+	if err != nil || (upstreamURL.Scheme != "http" && upstreamURL.Scheme != "https") || upstreamURL.Host == "" {
+		return nil, fmt.Errorf("orchestrator: invalid AterouterURL %q", cfg.AterouterURL)
+	}
 	clk, err := clock.NewVirtualClock(cfg.TimeScale)
 	if err != nil {
 		return nil, err
 	}
 	o := &Orchestrator{
-		cfg:      cfg,
-		clock:    clk,
-		sessions: make(map[string]*sessionRecord),
-		subReady: make(chan struct{}),
+		cfg:         cfg,
+		clock:       clk,
+		sessions:    make(map[string]*sessionRecord),
+		subReady:    make(chan struct{}),
+		upstreamURL: upstreamURL,
 	}
-	mux := http.NewServeMux()
-	mux.HandleFunc("/healthz", o.handleHealthz)
-	mux.HandleFunc("/v1alpha/tools/exec", o.handleToolExecProxy)
-	mux.HandleFunc("/v1alpha/sessions/", o.handleSessionControl)
-	mux.HandleFunc("/v1alpha/metrics", o.handleMetrics)
-	o.mux = mux
+	o.reverseProxy = o.newReverseProxy()
+	o.proxyHandler = http.HandlerFunc(o.handleDropInProxy)
+
+	adminMux := http.NewServeMux()
+	adminMux.HandleFunc("/healthz", o.handleHealthz)
+	adminMux.HandleFunc("/v1alpha/sessions/", o.handleSessionControl)
+	adminMux.HandleFunc("/v1alpha/metrics", o.handleMetrics)
+	o.adminMux = adminMux
+
+	combinedMux := http.NewServeMux()
+	combinedMux.HandleFunc("/healthz", o.handleHealthz)
+	combinedMux.HandleFunc("/v1alpha/sessions/", o.handleSessionControl)
+	combinedMux.HandleFunc("/v1alpha/metrics", o.handleMetrics)
+	combinedMux.Handle("/", o.proxyHandler)
+	o.combinedHandler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodConnect {
+			o.proxyHandler.ServeHTTP(w, r)
+			return
+		}
+		combinedMux.ServeHTTP(w, r)
+	})
 	return o, nil
 }
 
@@ -232,9 +258,28 @@ func (o *Orchestrator) Close() {
 	o.wg.Wait()
 }
 
-// ServeHTTP dispatches HTTP requests to the Orchestrator.
+// ProxyHandler returns the pure data-plane drop-in atenet-router proxy handler
+// with zero admin path collisions (suitable for running with a separate
+// --admin-addr listener).
+func (o *Orchestrator) ProxyHandler() http.Handler {
+	return o.proxyHandler
+}
+
+// AdminHandler returns the orchestrator control and observability handler
+// (/healthz, /v1alpha/sessions/..., /v1alpha/metrics).
+func (o *Orchestrator) AdminHandler() http.Handler {
+	return o.adminMux
+}
+
+// Handler returns the single-port handler muxing orchestrator admin routes
+// alongside the catch-all atenet-router proxy on /.
+func (o *Orchestrator) Handler() http.Handler {
+	return o.combinedHandler
+}
+
+// ServeHTTP dispatches HTTP requests to the Orchestrator's combined handler.
 func (o *Orchestrator) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	o.mux.ServeHTTP(w, r)
+	o.combinedHandler.ServeHTTP(w, r)
 }
 
 // Metrics returns a snapshot of orchestrator operational counters.
@@ -784,190 +829,6 @@ func (o *Orchestrator) handleSessionControl(w http.ResponseWriter, r *http.Reque
 	http.Error(w, "not found", http.StatusNotFound)
 }
 
-func (o *Orchestrator) handleToolExecProxy(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	hdrs, err := protocol.ParseSessionHeaders(r.Header, true)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
-	}
-	rawBody, err := io.ReadAll(io.LimitReader(r.Body, 16<<20))
-	if err != nil {
-		http.Error(w, fmt.Sprintf("read body: %v", err), http.StatusBadRequest)
-		return
-	}
-	var toolReq protocol.ToolExecRequest
-	if err := json.Unmarshal(rawBody, &toolReq); err != nil {
-		http.Error(w, fmt.Sprintf("invalid tool exec JSON: %v", err), http.StatusBadRequest)
-		return
-	}
-	if err := toolReq.Validate(); err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
-	}
-
-	now := time.Now()
-	actorID := hdrs.TargetActor.String()
-
-	o.mu.Lock()
-	s := o.getOrCreateSessionLocked(hdrs.SessionID, now)
-	if s.state.IsTerminal() {
-		o.mu.Unlock()
-		http.Error(w, "session is DELETED", http.StatusGone)
-		return
-	}
-	o.cancelSessionTimersLocked(s)
-	s.epoch++
-	s.actorRef = hdrs.TargetActor
-	s.actorRole = hdrs.ActorRole
-	s.inFlightTools++
-	s.lastToolActivity = now
-	s.state = protocol.SessionStateActing
-	waitSuspend := s.suspendDone
-	o.toolsProxied++
-
-	// 1. Notify llm-d of ACTING + workload duration hint asynchronously so
-	//    inference-plane KV hints never add latency to the tool execution
-	//    critical path. Canceled automatically if a subsequent LLM turn, IDLE
-	//    sweep, or DELETE advances the session epoch.
-	if o.cfg.OptimizeEnabled && o.cfg.LLMDRouterURL != "" && !o.closed {
-		hintMs := 0.0
-		if hdrs.HasToolHint {
-			hintMs = hdrs.ToolDurationHintMs
-		}
-		notifyCtx := o.runCtx
-		if notifyCtx == nil {
-			notifyCtx = context.Background()
-		}
-		actCtx, actCancel := context.WithTimeout(notifyCtx, 5*time.Second)
-		s.actNotifyCancel = actCancel
-		upd := protocol.SessionStateUpdateRequest{
-			State:              protocol.SessionStateActing,
-			ToolDurationHintMs: hintMs,
-			ToolName:           toolReq.ToolName,
-			ActorID:            actorID,
-			ActorRole:          hdrs.ActorRole,
-			Source:             "orchestrator-tool-proxy",
-		}
-		o.wg.Add(1)
-		go func(sessionID string, reqUpd protocol.SessionStateUpdateRequest) {
-			defer o.wg.Done()
-			defer actCancel()
-			_ = o.notifyRouterSessionState(actCtx, sessionID, reqUpd)
-		}(hdrs.SessionID, upd)
-	}
-	o.mu.Unlock()
-
-	defer func() {
-		o.mu.Lock()
-		if s.inFlightTools > 0 {
-			s.inFlightTools--
-		}
-		s.lastToolActivity = time.Now()
-		o.mu.Unlock()
-	}()
-
-	orchWakeWaitMs := 0.0
-	if o.cfg.OptimizeEnabled {
-		// 2. Ensure actor is RUNNING: serialize behind any in-flight SuspendActor,
-		//    join any in-flight Token-1 pre-warm (or concurrent tool resume), and
-		//    issue ResumeActor if still suspended, measuring exact virtual wait.
-		if waitSuspend != nil {
-			wakeStart := time.Now()
-			select {
-			case <-waitSuspend:
-				orchWakeWaitMs += o.clock.VirtualMs(time.Since(wakeStart))
-			case <-r.Context().Done():
-				http.Error(w, "canceled waiting for suspend", http.StatusRequestTimeout)
-				return
-			}
-		}
-
-		for {
-			o.mu.Lock()
-			if s.state.IsTerminal() {
-				o.mu.Unlock()
-				http.Error(w, "session is DELETED", http.StatusGone)
-				return
-			}
-			if s.actorState == protocol.ActorStateRunning {
-				o.mu.Unlock()
-				break
-			}
-			if waitPrewarm := s.prewarmDone; waitPrewarm != nil {
-				o.mu.Unlock()
-				wakeStart := time.Now()
-				select {
-				case <-waitPrewarm:
-					orchWakeWaitMs += o.clock.VirtualMs(time.Since(wakeStart))
-				case <-r.Context().Done():
-					http.Error(w, "canceled waiting for prewarm", http.StatusRequestTimeout)
-					return
-				}
-				continue
-			}
-			resCh := make(chan struct{})
-			s.prewarmDone = resCh
-			o.mu.Unlock()
-
-			wakeStart := time.Now()
-			resumeErr := o.callAteResume(r.Context(), actorID)
-			orchWakeWaitMs += o.clock.VirtualMs(time.Since(wakeStart))
-
-			o.mu.Lock()
-			if resumeErr == nil && !s.state.IsTerminal() {
-				s.actorState = protocol.ActorStateRunning
-			}
-			if s.prewarmDone == resCh {
-				s.prewarmDone = nil
-			}
-			o.mu.Unlock()
-			close(resCh)
-
-			if resumeErr != nil {
-				http.Error(w, fmt.Sprintf("resume actor failed: %v", resumeErr), http.StatusBadGateway)
-				return
-			}
-			break
-		}
-	}
-
-	// 3. Reverse-proxy tool execution request to atenet-router.
-	upReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, o.cfg.AterouterURL+r.URL.RequestURI(), bytes.NewReader(rawBody))
-	if err != nil {
-		http.Error(w, fmt.Sprintf("build aterouter request: %v", err), http.StatusInternalServerError)
-		return
-	}
-	copyHeaders(upReq.Header, r.Header)
-	upReq.Header.Set("Content-Type", "application/json")
-	upReq.Header.Set(protocol.HeaderSessionID, hdrs.SessionID)
-	upReq.Header.Set(protocol.HeaderTargetActor, actorID)
-	upReq.Header.Set(protocol.HeaderActorRole, string(hdrs.ActorRole))
-
-	upResp, err := o.cfg.HTTPClient.Do(upReq)
-	if err != nil {
-		http.Error(w, fmt.Sprintf("aterouter proxy error: %v", err), http.StatusBadGateway)
-		return
-	}
-	defer upResp.Body.Close()
-
-	if upResp.StatusCode < 300 {
-		o.mu.Lock()
-		if !s.state.IsTerminal() {
-			s.actorState = protocol.ActorStateRunning
-		}
-		o.mu.Unlock()
-	}
-
-	copyHeaders(w.Header(), upResp.Header)
-	w.Header().Set("X-Orchestrator-Wake-Wait-Ms", fmt.Sprintf("%.3f", orchWakeWaitMs))
-	w.WriteHeader(upResp.StatusCode)
-	_, _ = io.Copy(w, upResp.Body)
-}
-
 func (o *Orchestrator) handleHealthz(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -1074,10 +935,25 @@ func (o *Orchestrator) callAteDelete(ctx context.Context, actorID string) error 
 }
 
 func copyHeaders(dst, src http.Header) {
+	var connHop map[string]struct{}
+	for _, connVal := range src.Values("Connection") {
+		for _, tok := range strings.Split(connVal, ",") {
+			if name := strings.TrimSpace(tok); name != "" {
+				if connHop == nil {
+					connHop = make(map[string]struct{})
+				}
+				connHop[http.CanonicalHeaderKey(name)] = struct{}{}
+			}
+		}
+	}
 	for k, vals := range src {
-		switch http.CanonicalHeaderKey(k) {
+		canon := http.CanonicalHeaderKey(k)
+		switch canon {
 		case "Connection", "Keep-Alive", "Proxy-Authenticate", "Proxy-Authorization",
 			"Te", "Trailers", "Transfer-Encoding", "Upgrade", "Content-Length":
+			continue
+		}
+		if _, skip := connHop[canon]; skip {
 			continue
 		}
 		for _, v := range vals {
