@@ -175,7 +175,7 @@ func (t *scopedAterouterTransport) DialAterouterContext(ctx context.Context, net
 // In direct HTTPS mode (BaseURL starts with "https://"), requests to the
 // configured atenet-router host use rotating mTLS (CertFile + CAFile) with
 // HTTP/2 enabled, while requests to other hosts (such as the in-process
-// ATEHTTPBridge or llm-d) use a standard pooled HTTP transport.
+// ATEHTTPBridge or the inference router) use a standard pooled HTTP transport.
 //
 // In forwarder mode (BaseURL starts with "http://"), requests route over plain
 // pooled HTTP without requiring pod certificate files, avoiding atenet-router

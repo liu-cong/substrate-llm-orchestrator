@@ -178,7 +178,7 @@ func TestAterouterTransportRotatingMTLSAndHostScoping(t *testing.T) {
 		t.Fatalf("got client CN %q, want spiffe-client-v1", body1)
 	}
 
-	// Host-scoped transport must still allow plain HTTP calls to other hosts (for example llm-d).
+	// Host-scoped transport must still allow plain HTTP calls to other hosts (for example the inference router).
 	plainResp, err := client.Get(plainSrv.URL)
 	if err != nil {
 		t.Fatalf("plain GET via scoped transport: %v", err)

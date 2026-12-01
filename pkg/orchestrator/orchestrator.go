@@ -1,7 +1,7 @@
 // Package orchestrator implements substrate-llm-orchestrator:
 // an HTTP reverse proxy in front of atenet-router, a pure-Go ZMQ SUB consumer
-// of llm-d session.events, and the central session lifecycle state inferrer
-// keeping both inference (llm-d) and Agent Substrate (ateapi) planes in sync.
+// of inference-stack session.events, and the central session lifecycle state
+// inferrer keeping both inference and Agent Substrate (ateapi) planes in sync.
 package orchestrator
 
 import (
@@ -26,17 +26,17 @@ import (
 
 // Config configures substrate-llm-orchestrator.
 type Config struct {
-	AterouterURL    string
-	AteAPIURL       string
-	LLMDRouterURL   string
-	ZMQPubAddr      string
-	OptimizeEnabled bool
-	TimeScale       float64
-	BreakEvenTTFTMs float64
-	StopGraceWindow time.Duration
-	IdleTimeout     time.Duration
-	IdleSweepEvery  time.Duration
-	HTTPClient      *http.Client
+	AterouterURL       string
+	AteAPIURL          string
+	InferenceRouterURL string
+	InferenceZMQAddr   string
+	OptimizeEnabled    bool
+	TimeScale          float64
+	BreakEvenTTFTMs    float64
+	StopGraceWindow    time.Duration
+	IdleTimeout        time.Duration
+	IdleSweepEvery     time.Duration
+	HTTPClient         *http.Client
 }
 
 func (c Config) withDefaults() (Config, error) {
@@ -48,7 +48,8 @@ func (c Config) withDefaults() (Config, error) {
 		c.AteAPIURL = c.AterouterURL
 	}
 	c.AteAPIURL = strings.TrimRight(c.AteAPIURL, "/")
-	c.LLMDRouterURL = strings.TrimRight(strings.TrimSpace(c.LLMDRouterURL), "/")
+	c.InferenceRouterURL = strings.TrimRight(strings.TrimSpace(c.InferenceRouterURL), "/")
+	c.InferenceZMQAddr = strings.TrimSpace(c.InferenceZMQAddr)
 
 	if c.TimeScale == 0 {
 		c.TimeScale = 1.0
@@ -211,7 +212,7 @@ func (o *Orchestrator) Start(ctx context.Context) error {
 		return nil
 	}
 
-	if o.cfg.ZMQPubAddr != "" {
+	if o.cfg.InferenceZMQAddr != "" {
 		o.wg.Add(1)
 		go o.runZMQSubscriber(runCtx)
 	} else {
@@ -396,7 +397,7 @@ func (o *Orchestrator) runSingleSubLoop(ctx context.Context, markReady func()) {
 	sub := zmq4.NewSub(ctx)
 	defer sub.Close()
 
-	if err := sub.Dial(o.cfg.ZMQPubAddr); err != nil {
+	if err := sub.Dial(o.cfg.InferenceZMQAddr); err != nil {
 		return
 	}
 	if err := sub.SetOption(zmq4.OptionSubscribe, protocol.ZMQTopicSessionEvents); err != nil {
@@ -692,7 +693,7 @@ func (o *Orchestrator) sweepIdleSessions(ctx context.Context) {
 	}
 	o.mu.Unlock()
 
-	// Notify both planes consistently: Substrate (SuspendActor) and llm-d (IDLE).
+	// Notify both planes consistently: Substrate (SuspendActor) and the inference router (IDLE).
 	for _, c := range candidates {
 		if c.needSusp {
 			err := o.callAteSuspend(ctx, c.actorID)
@@ -707,7 +708,7 @@ func (o *Orchestrator) sweepIdleSessions(ctx context.Context) {
 			close(c.suspendCh)
 		}
 
-		if o.cfg.LLMDRouterURL != "" {
+		if o.cfg.InferenceRouterURL != "" {
 			o.mu.Lock()
 			stillIdle := c.rec.epoch == c.idleEpoch && c.rec.state == protocol.SessionStateIdle
 			o.mu.Unlock()
@@ -807,7 +808,7 @@ func (o *Orchestrator) handleSessionControl(w http.ResponseWriter, r *http.Reque
 				return
 			}
 		}
-		if o.cfg.OptimizeEnabled && o.cfg.LLMDRouterURL != "" {
+		if o.cfg.OptimizeEnabled && o.cfg.InferenceRouterURL != "" {
 			if err := o.notifyRouterSessionState(r.Context(), sessionID, protocol.SessionStateUpdateRequest{
 				State:     protocol.SessionStateDeleted,
 				ActorID:   actorID,
@@ -855,7 +856,7 @@ func (o *Orchestrator) notifyRouterSessionState(ctx context.Context, sessionID s
 	if err != nil {
 		return err
 	}
-	url := fmt.Sprintf("%s/v1alpha/sessions/%s/state", o.cfg.LLMDRouterURL, sessionID)
+	url := fmt.Sprintf("%s/v1alpha/sessions/%s/state", o.cfg.InferenceRouterURL, sessionID)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(payload))
 	if err != nil {
 		return err
@@ -869,7 +870,7 @@ func (o *Orchestrator) notifyRouterSessionState(ctx context.Context, sessionID s
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, resp.Body)
 	if resp.StatusCode >= 300 {
-		return fmt.Errorf("orchestrator: llm-d state update status %d", resp.StatusCode)
+		return fmt.Errorf("orchestrator: inference router state update status %d", resp.StatusCode)
 	}
 	o.mu.Lock()
 	o.stateUpdatesSent++

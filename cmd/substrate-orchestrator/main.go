@@ -2,8 +2,8 @@
 // a drop-in HTTP and CONNECT reverse proxy in front of atenet-router (direct
 // mTLS or scoped ate-system forwarder), an in-process go.ate.dev/substrate
 // v1.0.0 gRPC control-plane bridge with live actor active/resuming/suspended
-// accounting, a pure-Go ZMQ SUB subscriber to llm-d, and a central dual-plane
-// idle lifecycle inferrer.
+// accounting, a pure-Go ZMQ SUB subscriber to the inference stack, and a central
+// dual-plane idle lifecycle inferrer.
 package main
 
 import (
@@ -38,8 +38,8 @@ type orchestratorOptions struct {
 	ateAtespace         string
 	ateTemplate         string
 	ateSuspendMode      string
-	llmdRouterURL       string
-	zmqPubAddr          string
+	inferenceURL        string
+	inferenceZMQ        string
 	optimize            bool
 	timeScale           float64
 	breakEvenTTFTMs     float64
@@ -142,16 +142,16 @@ func buildOrchestratorHandlers(ctx context.Context, opts orchestratorOptions) (o
 	}
 
 	orch, err := orchestrator.New(orchestrator.Config{
-		AterouterURL:    opts.aterouterURL,
-		AteAPIURL:       ateAPIURL,
-		LLMDRouterURL:   opts.llmdRouterURL,
-		ZMQPubAddr:      opts.zmqPubAddr,
-		OptimizeEnabled: opts.optimize,
-		TimeScale:       opts.timeScale,
-		BreakEvenTTFTMs: opts.breakEvenTTFTMs,
-		StopGraceWindow: opts.stopGrace,
-		IdleTimeout:     opts.idleTimeout,
-		HTTPClient:      httpClient,
+		AterouterURL:       opts.aterouterURL,
+		AteAPIURL:          ateAPIURL,
+		InferenceRouterURL: opts.inferenceURL,
+		InferenceZMQAddr:   opts.inferenceZMQ,
+		OptimizeEnabled:    opts.optimize,
+		TimeScale:          opts.timeScale,
+		BreakEvenTTFTMs:    opts.breakEvenTTFTMs,
+		StopGraceWindow:    opts.stopGrace,
+		IdleTimeout:        opts.idleTimeout,
+		HTTPClient:         httpClient,
 	})
 	if err != nil {
 		runCleanups()
@@ -318,8 +318,8 @@ func run(ctx context.Context, stop func(), listenAddr string, opts orchestratorO
 		}
 	}
 
-	fmt.Printf("substrate-orchestrator listening on %s (admin=%q aterouter=%s ate_grpc=%q llmd_router=%s zmq_sub=%s optimize=%v)\n",
-		listenAddr, opts.adminAddr, opts.aterouterURL, opts.ateGRPCEndpoint, opts.llmdRouterURL, opts.zmqPubAddr, opts.optimize)
+	fmt.Printf("substrate-orchestrator listening on %s (admin=%q aterouter=%s ate_grpc=%q inference_url=%s inference_zmq=%s optimize=%v)\n",
+		listenAddr, opts.adminAddr, opts.aterouterURL, opts.ateGRPCEndpoint, opts.inferenceURL, opts.inferenceZMQ, opts.optimize)
 
 	return serveOrchestrator(ctx, stop, proxyLis, adminLis, handlers, 5*time.Second)
 }
@@ -338,8 +338,8 @@ func main() {
 	ateAtespace := flag.String("ate-atespace", "default", "Default Substrate atespace for actor lifecycle routes")
 	ateTemplate := flag.String("ate-template", "agent-sandbox", "Default Substrate ActorTemplate name")
 	ateSuspendMode := flag.String("ate-suspend-mode", "sync", "SuspendActor durability mode: sync (DURABILITY_MODE_SYNCHRONOUS) or async")
-	llmdRouterURL := flag.String("llmd-router-url", "http://127.0.0.1:8080", "llm-d base URL for session state updates")
-	zmqPubAddr := flag.String("zmq-pub-addr", "tcp://127.0.0.1:5557", "llm-d ZMQ PUB endpoint to subscribe to")
+	inferenceURL := flag.String("inference-url", "http://127.0.0.1:8080", "Inference router base URL for session state updates")
+	inferenceZMQ := flag.String("inference-zmq", "tcp://127.0.0.1:5557", "Inference stack ZMQ PUB endpoint to subscribe to")
 	optimize := flag.Bool("optimize", true, "Enable ZMQ optimization reactions and dual-plane idle inference")
 	timeScale := flag.Float64("time-scale", 1.0, "Time dilation scale (1.0 for real-time production)")
 	breakEvenTTFTMs := flag.Float64("break-even-ttft-ms", 1000.0, "TTFT threshold (ms) to suspend idle tool-executor actors")
@@ -364,8 +364,8 @@ func main() {
 		ateAtespace:         *ateAtespace,
 		ateTemplate:         *ateTemplate,
 		ateSuspendMode:      *ateSuspendMode,
-		llmdRouterURL:       *llmdRouterURL,
-		zmqPubAddr:          *zmqPubAddr,
+		inferenceURL:        *inferenceURL,
+		inferenceZMQ:        *inferenceZMQ,
 		optimize:            *optimize,
 		timeScale:           *timeScale,
 		breakEvenTTFTMs:     *breakEvenTTFTMs,

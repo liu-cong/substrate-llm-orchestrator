@@ -1,5 +1,6 @@
 // Package protocol defines standardized headers, domain enums, ZMQ event frames,
-// and HTTP API payloads shared between llm-d and substrate-llm-orchestrator.
+// and HTTP API payloads shared between an inference stack and
+// substrate-llm-orchestrator.
 package protocol
 
 import (
@@ -135,7 +136,7 @@ func (a KVHintAction) Valid() bool {
 	}
 }
 
-// SessionEventType discriminates ZMQ events published by llm-d on
+// SessionEventType discriminates ZMQ events published by an inference stack on
 // ZMQTopicSessionEvents.
 type SessionEventType string
 
@@ -233,7 +234,7 @@ func ParseSessionHeaders(h http.Header, requireActor bool) (SessionHeaders, erro
 	return out, nil
 }
 
-// SessionEvent is published by llm-d over a ZMQ PUB socket on topic
+// SessionEvent is published by an inference stack over a ZMQ PUB socket on topic
 // ZMQTopicSessionEvents as a two-frame message: [topic, json_payload].
 type SessionEvent struct {
 	EventType          SessionEventType `json:"event_type"`
@@ -276,7 +277,7 @@ func (e SessionEvent) Validate() error {
 }
 
 // SessionStateUpdateRequest is the payload for POST /v1alpha/sessions/{id}/state
-// on llm-d, sent by substrate-llm-orchestrator.
+// on the inference router, sent by substrate-llm-orchestrator.
 type SessionStateUpdateRequest struct {
 	State              SessionState `json:"state"`
 	ToolDurationHintMs float64      `json:"tool_duration_hint_ms,omitempty"`

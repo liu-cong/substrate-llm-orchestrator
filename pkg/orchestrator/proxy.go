@@ -310,9 +310,9 @@ func (o *Orchestrator) acquireSessionForProxy(
 	waitSuspend = s.suspendDone
 	o.toolsProxied++
 
-	// Notify llm-d of ACTING + workload duration hint asynchronously when an
-	// explicit session ID is associated with this request or bound to this actor.
-	if o.cfg.OptimizeEnabled && o.cfg.LLMDRouterURL != "" && !o.closed &&
+	// Notify the inference router of ACTING + workload duration hint asynchronously
+	// when an explicit session ID is associated with this request or bound to this actor.
+	if o.cfg.OptimizeEnabled && o.cfg.InferenceRouterURL != "" && !o.closed &&
 		(meta.HasExplicitSessionID || s.sessionID != actorID) {
 		hintMs := 0.0
 		if meta.HasToolHint {

@@ -86,8 +86,8 @@ func TestParseHostTargetActor(t *testing.T) {
 		{name: "ipv4 literal", host: "127.0.0.1:8090", wantErr: true},
 		{name: "ipv6 literal", host: "[::1]:8090", wantErr: true},
 		{name: "two labels", host: "actor-1.team-a", wantErr: true},
-		{name: "k8s svc short", host: "substrate-orchestrator.llmd-orchestrator.svc:8090", wantErr: true},
-		{name: "k8s svc fqdn", host: "substrate-orchestrator.llmd-orchestrator.svc.cluster.local:8090", wantErr: true},
+		{name: "k8s svc short", host: "substrate-orchestrator.substrate-orchestrator.svc:8090", wantErr: true},
+		{name: "k8s svc fqdn", host: "substrate-orchestrator.substrate-orchestrator.svc.cluster.local:8090", wantErr: true},
 		{name: "bad port", host: "actor-1.team-a.actor.local:99999", wantErr: true},
 	}
 

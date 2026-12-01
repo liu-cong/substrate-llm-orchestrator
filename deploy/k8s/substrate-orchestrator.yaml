@@ -1,22 +1,22 @@
 # Generic Kubernetes manifest for substrate-orchestrator.
-# Replace placeholder image, namespace, llm-d endpoints, and Substrate atespace/template
+# Replace placeholder image, namespace, inference router endpoints, and Substrate atespace/template
 # values to match your cluster before applying.
 apiVersion: v1
 kind: Namespace
 metadata:
-  name: llmd-orchestrator
+  name: substrate-orchestrator
 ---
 apiVersion: v1
 kind: ServiceAccount
 metadata:
   name: substrate-orchestrator
-  namespace: llmd-orchestrator
+  namespace: substrate-orchestrator
 ---
 apiVersion: v1
 kind: Service
 metadata:
   name: substrate-orchestrator
-  namespace: llmd-orchestrator
+  namespace: substrate-orchestrator
   labels:
     app.kubernetes.io/name: substrate-orchestrator
 spec:
@@ -34,7 +34,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: substrate-orchestrator
-  namespace: llmd-orchestrator
+  namespace: substrate-orchestrator
   labels:
     app.kubernetes.io/name: substrate-orchestrator
 spec:
@@ -65,8 +65,8 @@ spec:
             - "--ate-atespace=$(ATE_ATESPACE)"
             - "--ate-template=$(ATE_TEMPLATE)"
             - "--ate-suspend-mode=sync"
-            - "--llmd-router-url=$(LLMD_ROUTER_URL)"
-            - "--zmq-pub-addr=$(LLMD_ZMQ_PUB_ADDR)"
+            - "--inference-url=$(INFERENCE_ROUTER_URL)"
+            - "--inference-zmq=$(INFERENCE_ZMQ_ADDR)"
             - "--optimize=true"
             - "--time-scale=1.0"
             - "--break-even-ttft-ms=1000"
@@ -86,10 +86,10 @@ spec:
               value: "default"
             - name: ATE_TEMPLATE
               value: "agent-sandbox"
-            - name: LLMD_ROUTER_URL
-              value: "http://llmd-router.llmd-system.svc.cluster.local:8080"
-            - name: LLMD_ZMQ_PUB_ADDR
-              value: "tcp://llmd-router.llmd-system.svc.cluster.local:5557"
+            - name: INFERENCE_ROUTER_URL
+              value: "http://inference-router.default.svc.cluster.local:8080"
+            - name: INFERENCE_ZMQ_ADDR
+              value: "tcp://inference-router.default.svc.cluster.local:5557"
           ports:
             - name: http
               containerPort: 8090

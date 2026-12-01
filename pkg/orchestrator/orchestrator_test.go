@@ -24,12 +24,12 @@ type recordedStateUpdate struct {
 	Req       protocol.SessionStateUpdateRequest
 }
 
-type fakeLLMD struct {
+type fakeInferenceRouter struct {
 	mu      sync.Mutex
 	updates []recordedStateUpdate
 }
 
-func (f *fakeLLMD) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+func (f *fakeInferenceRouter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost || !strings.HasPrefix(r.URL.Path, "/v1alpha/sessions/") || !strings.HasSuffix(r.URL.Path, "/state") {
 		http.Error(w, "not found", http.StatusNotFound)
 		return
@@ -55,7 +55,7 @@ func (f *fakeLLMD) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (f *fakeLLMD) UpdatesFor(sessionID string) []protocol.SessionStateUpdateRequest {
+func (f *fakeInferenceRouter) UpdatesFor(sessionID string) []protocol.SessionStateUpdateRequest {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	var out []protocol.SessionStateUpdateRequest
@@ -67,7 +67,7 @@ func (f *fakeLLMD) UpdatesFor(sessionID string) []protocol.SessionStateUpdateReq
 	return out
 }
 
-func (f *fakeLLMD) TotalUpdates() int {
+func (f *fakeInferenceRouter) TotalUpdates() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return len(f.updates)
@@ -220,15 +220,15 @@ func (s *fakeSubstrate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 type testStack struct {
-	pub     zmq4.Socket
-	pubAddr string
-	llmd    *fakeLLMD
-	sub     *fakeSubstrate
-	orch    *Orchestrator
-	llmdSrv *httptest.Server
-	subSrv  *httptest.Server
-	orchSrv *httptest.Server
-	cancel  context.CancelFunc
+	pub          zmq4.Socket
+	pubAddr      string
+	inference    *fakeInferenceRouter
+	sub          *fakeSubstrate
+	orch         *Orchestrator
+	inferenceSrv *httptest.Server
+	subSrv       *httptest.Server
+	orchSrv      *httptest.Server
+	cancel       context.CancelFunc
 }
 
 func newTestStack(
@@ -250,27 +250,27 @@ func newTestStack(
 	}
 	pubAddr := "tcp://" + pub.Addr().String()
 
-	llmd := &fakeLLMD{}
-	llmdSrv := httptest.NewServer(llmd)
+	inference := &fakeInferenceRouter{}
+	inferenceSrv := httptest.NewServer(inference)
 
 	sub := newFakeSubstrate(suspendDelay, resumeDelay)
 	subSrv := httptest.NewServer(sub)
 
 	orch, err := New(Config{
-		AterouterURL:    subSrv.URL,
-		AteAPIURL:       subSrv.URL,
-		LLMDRouterURL:   llmdSrv.URL,
-		ZMQPubAddr:      pubAddr,
-		OptimizeEnabled: optimize,
-		TimeScale:       timeScale,
-		BreakEvenTTFTMs: 1000.0,
-		StopGraceWindow: stopGrace,
-		IdleTimeout:     idleTimeout,
-		IdleSweepEvery:  idleTimeout / 10,
+		AterouterURL:       subSrv.URL,
+		AteAPIURL:          subSrv.URL,
+		InferenceRouterURL: inferenceSrv.URL,
+		InferenceZMQAddr:   pubAddr,
+		OptimizeEnabled:    optimize,
+		TimeScale:          timeScale,
+		BreakEvenTTFTMs:    1000.0,
+		StopGraceWindow:    stopGrace,
+		IdleTimeout:        idleTimeout,
+		IdleSweepEvery:     idleTimeout / 10,
 	})
 	if err != nil {
 		subSrv.Close()
-		llmdSrv.Close()
+		inferenceSrv.Close()
 		_ = pub.Close()
 		cancel()
 		t.Fatalf("orchestrator.New: %v", err)
@@ -287,21 +287,21 @@ func newTestStack(
 	orchSrv := httptest.NewServer(orch)
 
 	st := &testStack{
-		pub:     pub,
-		pubAddr: pubAddr,
-		llmd:    llmd,
-		sub:     sub,
-		orch:    orch,
-		llmdSrv: llmdSrv,
-		subSrv:  subSrv,
-		orchSrv: orchSrv,
-		cancel:  cancel,
+		pub:          pub,
+		pubAddr:      pubAddr,
+		inference:    inference,
+		sub:          sub,
+		orch:         orch,
+		inferenceSrv: inferenceSrv,
+		subSrv:       subSrv,
+		orchSrv:      orchSrv,
+		cancel:       cancel,
 	}
 	t.Cleanup(func() {
 		orchSrv.Close()
 		orch.Close()
 		subSrv.Close()
-		llmdSrv.Close()
+		inferenceSrv.Close()
 		_ = pub.Close()
 		cancel()
 	})
@@ -422,12 +422,12 @@ func TestOrchestratorPrewarmOverlapAndToolProxy(t *testing.T) {
 		t.Fatalf("expected actor pre-warmed with ~0ms wake wait, got PreWarmed=%v WakeWaitMs=%.2f", res.PreWarmed, res.WakeWaitMs)
 	}
 
-	// Async ACTING state update with 12000ms hint must arrive at llm-d and be accounted.
-	waitUntil(t, 2*time.Second, "ACTING state update on llm-d", func() bool {
+	// Async ACTING state update with 12000ms hint must arrive at the inference router and be accounted.
+	waitUntil(t, 2*time.Second, "ACTING state update on inference router", func() bool {
 		if st.orch.Metrics().StateUpdatesSent < 1 {
 			return false
 		}
-		for _, u := range st.llmd.UpdatesFor("sess-prewarm") {
+		for _, u := range st.inference.UpdatesFor("sess-prewarm") {
 			if u.State == protocol.SessionStateActing && u.ToolDurationHintMs == 12000 && u.ToolName == "run_tests" {
 				return true
 			}
@@ -502,7 +502,7 @@ func TestCentralIdleInferrerDualPlaneSync(t *testing.T) {
 		if st.sub.actorState(ref.String()) != protocol.ActorStateSuspended {
 			return false
 		}
-		for _, u := range st.llmd.UpdatesFor("sess-idle") {
+		for _, u := range st.inference.UpdatesFor("sess-idle") {
 			if u.State == protocol.SessionStateIdle && u.Source == "central-idle-inferrer" {
 				return true
 			}
@@ -539,9 +539,9 @@ func TestControlModeDisablesOptimizationsButProxiesCleanly(t *testing.T) {
 	om := st.orch.Metrics()
 	suspends, resumes, deletes := st.sub.counts()
 	if om.ToolsProxied != 1 || om.ZMQEventsReceived != 0 || om.StateUpdatesSent != 0 ||
-		st.llmd.TotalUpdates() != 0 || suspends != 0 || resumes != 0 || deletes != 0 {
-		t.Fatalf("expected control mode zero signals/updates/ateapi calls, got orch=%+v llmdUpdates=%d ate=(%d,%d,%d)",
-			om, st.llmd.TotalUpdates(), suspends, resumes, deletes)
+		st.inference.TotalUpdates() != 0 || suspends != 0 || resumes != 0 || deletes != 0 {
+		t.Fatalf("expected control mode zero signals/updates/ateapi calls, got orch=%+v inferenceUpdates=%d ate=(%d,%d,%d)",
+			om, st.inference.TotalUpdates(), suspends, resumes, deletes)
 	}
 }
 
@@ -571,14 +571,14 @@ func TestOrchestratorStopGraceSuspendAndDeleteSync(t *testing.T) {
 			st.orch.Metrics().StopGraceSuspends >= 1
 	})
 
-	// Short post-stop pause must NOT emit IDLE to llm-d before IdleTimeout fires.
-	for _, u := range st.llmd.UpdatesFor("sess-grace") {
+	// Short post-stop pause must NOT emit IDLE to the inference router before IdleTimeout fires.
+	for _, u := range st.inference.UpdatesFor("sess-grace") {
 		if u.State == protocol.SessionStateIdle {
 			t.Fatalf("unexpected IDLE update during short stop-grace pause: %+v", u)
 		}
 	}
 
-	// Explicit DELETE /v1alpha/sessions/sess-grace must delete actor and notify llm-d.
+	// Explicit DELETE /v1alpha/sessions/sess-grace must delete actor and notify the inference router.
 	delReq, _ := http.NewRequest(http.MethodDelete, st.orchSrv.URL+"/v1alpha/sessions/sess-grace", nil)
 	delResp, err := http.DefaultClient.Do(delReq)
 	if err != nil {
@@ -593,20 +593,20 @@ func TestOrchestratorStopGraceSuspendAndDeleteSync(t *testing.T) {
 		t.Fatalf("actor state after DELETE = %q, want DELETED", got)
 	}
 	foundDeleted := false
-	for _, u := range st.llmd.UpdatesFor("sess-grace") {
+	for _, u := range st.inference.UpdatesFor("sess-grace") {
 		if u.State == protocol.SessionStateDeleted && u.Source == "orchestrator-delete" {
 			foundDeleted = true
 		}
 	}
 	if !foundDeleted {
-		t.Fatalf("expected DELETED state update on llm-d, got %+v", st.llmd.UpdatesFor("sess-grace"))
+		t.Fatalf("expected DELETED state update on inference router, got %+v", st.inference.UpdatesFor("sess-grace"))
 	}
 }
 
 func TestCentralIdleInferrerDemotesKVAfterTTFTActorSuspend(t *testing.T) {
 	// Even when a tool-executor actor was already suspended during TTFT, the
 	// central idle inferrer must still transition the session to IDLE after
-	// IdleTimeout and notify llm-d so both planes converge cleanly.
+	// IdleTimeout and notify the inference router so both planes converge cleanly.
 	st := newTestStack(t, 200.0, true, 1500*time.Millisecond, 6*time.Second, 0, 0)
 
 	ref := protocol.ActorRef{Atespace: "prod", Actor: "ttft-stop-1"}
@@ -634,7 +634,7 @@ func TestCentralIdleInferrerDemotesKVAfterTTFTActorSuspend(t *testing.T) {
 		if st.sub.actorState(ref.String()) != protocol.ActorStateSuspended {
 			return false
 		}
-		for _, u := range st.llmd.UpdatesFor("sess-ttft-stop") {
+		for _, u := range st.inference.UpdatesFor("sess-ttft-stop") {
 			if u.State == protocol.SessionStateIdle {
 				return true
 			}
@@ -1059,16 +1059,16 @@ func TestDropInProxyTargetResolutionHeaderPortAndHostSubdomain(t *testing.T) {
 	ateapiSrv := httptest.NewServer(ateapi)
 	defer ateapiSrv.Close()
 
-	llmd := &fakeLLMD{}
-	llmdSrv := httptest.NewServer(llmd)
-	defer llmdSrv.Close()
+	inference := &fakeInferenceRouter{}
+	inferenceSrv := httptest.NewServer(inference)
+	defer inferenceSrv.Close()
 
 	orch, err := New(Config{
-		AterouterURL:    aterouter.URL,
-		AteAPIURL:       ateapiSrv.URL,
-		LLMDRouterURL:   llmdSrv.URL,
-		OptimizeEnabled: true,
-		IdleTimeout:     10 * time.Minute,
+		AterouterURL:       aterouter.URL,
+		AteAPIURL:          ateapiSrv.URL,
+		InferenceRouterURL: inferenceSrv.URL,
+		OptimizeEnabled:    true,
+		IdleTimeout:        10 * time.Minute,
 	})
 	if err != nil {
 		t.Fatalf("New: %v", err)
